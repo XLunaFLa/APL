@@ -55,6 +55,10 @@ local SkillTree = require(ReplicatedStorage.Shared.SkillTree)
 local TokenShop = require(ReplicatedStorage.Shared.TokenShop)
 local Elements = require(ReplicatedStorage.Shared.Elements)
 local ServerClock = require(ReplicatedStorage.Shared.ServerClock)
+local okArenaSeason, ArenaSeason = pcall(function() return require(ReplicatedStorage.Shared.ArenaSeason) end)
+if not okArenaSeason or type(ArenaSeason) ~= "table" then ArenaSeason = nil end
+local okArenaLegacy, ArenaLegacy = pcall(function() return require(ReplicatedStorage.Shared.Arena) end)
+if not okArenaLegacy or type(ArenaLegacy) ~= "table" then ArenaLegacy = nil end
 
 if not game:IsLoaded() then
     game.Loaded:Wait()
@@ -77,6 +81,15 @@ end
 local PlayerData = requireClientModule("PlayerData")
 local Field = requireClientModule("Field")
 local BannerUI = requireClientModule("BannerUI", "BannerScenes")
+local StoryUI = requireClientModule("StoryUI")
+local BossRushUI = requireClientModule("BossRushUI")
+local RaidUI = requireClientModule("RaidUI")
+local ElemRushUI = requireClientModule("ElemRushUI")
+local DungeonUI = requireClientModule("DungeonUI")
+local GuildUI = requireClientModule("GuildUI")
+local ArenaSeasonUI = requireClientModule("ArenaSeasonUI")
+local ArenaUI = requireClientModule("ArenaUI")
+local SecretUI = requireClientModule("SecretUI")
 
 restoreIdentity()
 
@@ -162,22 +175,68 @@ end
 
 -- Battle State Tracker from Net.Event("Battle")
 local BattleState = {
-    mode = "waves", -- waves | story | raid | rush | elem | dungeon | gboss | arena | duel
-    raw = {},
+    mode = "waves", -- waves | story | raid | rush | elem | dungeon | gboss | arena | worldboss | duel
+    raw = nil,
     inFight = false,
     storyEnded = false,
     raidEnded = false,
+    raidLobby = false,
     rushChoice = false,
     rushBossIndex = 0,
     rushEnded = false,
     elemEnded = false,
     dungeonEnded = false,
+    gbossEnded = false,
+    arenaEnded = false,
     dungeonTurn = nil,
     dungeonChoice = nil,
     secretOffer = false,
     reviveOffer = nil,
     lastEndAt = 0,
 }
+
+local lastNotifiedByKey = {}
+local function notifyOnce(key, title, content, minIntervalSec)
+    local now = os.clock()
+    if (now - (lastNotifiedByKey[key] or 0)) < (minIntervalSec or 20) then
+        return
+    end
+    lastNotifiedByKey[key] = now
+    notify(title, content, 3.5)
+end
+
+local function safeUiBool(mod, fnName)
+    if type(mod) ~= "table" or type(mod[fnName]) ~= "function" then
+        return false
+    end
+    local ok, v = safeGameCall(mod[fnName])
+    return ok and v == true
+end
+
+local function syncBattleModeFromGame()
+    if safeUiBool(DungeonUI, "InFight") then
+        BattleState.mode = "dungeon"
+    elseif safeUiBool(ElemRushUI, "InFight") then
+        BattleState.mode = "elem"
+    elseif safeUiBool(RaidUI, "InRaid") then
+        BattleState.mode = "raid"
+    elseif safeUiBool(BossRushUI, "InRush") then
+        BattleState.mode = "rush"
+    elseif safeUiBool(GuildUI, "InFight") then
+        if BattleState.mode ~= "worldboss" and BattleState.mode ~= "gboss" then
+            BattleState.mode = "gboss"
+        end
+    elseif safeUiBool(ArenaSeasonUI, "InArena") or safeUiBool(ArenaUI, "InArena") then
+        BattleState.mode = "arena"
+    elseif safeUiBool(StoryUI, "InStory") then
+        BattleState.mode = "story"
+    elseif BattleState.raw == nil then
+        BattleState.mode = "waves"
+    end
+    return BattleState.mode
+end
+
+syncBattleModeFromGame()
 
 local ActiveRun = {
     mode = "waves",
@@ -208,11 +267,16 @@ trackConnection(Net.Event("Battle").OnClientEvent:Connect(function(kind, payload
         BattleState.inFight = payload.state == "fight"
         BattleState.storyEnded = false
         BattleState.raidEnded = false
-        BattleState.rushChoice = false
         BattleState.rushEnded = false
         BattleState.elemEnded = false
         BattleState.dungeonEnded = false
+        BattleState.gbossEnded = false
+        BattleState.arenaEnded = false
         BattleState.reviveOffer = nil
+        BattleState.rushChoice = (payload.state == "rushchoice")
+        if type(payload.rush) == "table" and tonumber(payload.rush.idx) then
+            BattleState.rushBossIndex = tonumber(payload.rush.idx)
+        end
         local newMode = "waves"
         if payload.dg then
             newMode = "dungeon"
@@ -231,6 +295,7 @@ trackConnection(Net.Event("Battle").OnClientEvent:Connect(function(kind, payload
         elseif payload.story then
             newMode = "story"
         end
+        BattleState.raidLobby = (newMode == "raid" and payload.state == "lobby")
         BattleState.mode = newMode
         if newMode ~= prevMode then
             if newMode == "waves" and prevMode ~= "waves" and prevMode ~= "story" then
@@ -255,6 +320,7 @@ trackConnection(Net.Event("Battle").OnClientEvent:Connect(function(kind, payload
         SessionStats.battlesCleared += 1
     elseif kind == "raidend" then
         BattleState.raidEnded = true
+        BattleState.raidLobby = false
         BattleState.inFight = false
         BattleState.lastEndAt = os.clock()
         SessionStats.battlesCleared += 1
@@ -274,6 +340,16 @@ trackConnection(Net.Event("Battle").OnClientEvent:Connect(function(kind, payload
         BattleState.lastEndAt = os.clock()
     elseif kind == "erushend" then
         BattleState.elemEnded = true
+        BattleState.inFight = false
+        BattleState.lastEndAt = os.clock()
+        SessionStats.battlesCleared += 1
+    elseif kind == "gbossend" then
+        BattleState.gbossEnded = true
+        BattleState.inFight = false
+        BattleState.lastEndAt = os.clock()
+        SessionStats.battlesCleared += 1
+    elseif kind == "arenaend" then
+        BattleState.arenaEnded = true
         BattleState.inFight = false
         BattleState.lastEndAt = os.clock()
         SessionStats.battlesCleared += 1
@@ -741,8 +817,10 @@ local formatFoodInfoDesc
 local getHeroGearRole
 local equipBestGearOnce
 local formatCrestStatusDesc
+local formatBossesStatusDesc
 local refreshTelemetryNow
 local StatusPara
+local BossesStatusPara
 local FoodInfoPara
 local CrestStatusPara
 
@@ -793,6 +871,7 @@ local LangMap_EN_ID = {
     ["Set Game Battle Speed"] = "Kecepatan Battle Game",
 
     -- Tab 2: Raids & Bosses
+    ["Bosses & Events Status"] = "Status Boss & Event",
     ["Raid Automation"] = "Otomatisasi Raid",
     ["Raid Boss"] = "Boss Raid",
     ["Raid Difficulty"] = "Tingkat Kesulitan Raid",
@@ -1058,7 +1137,7 @@ local function applyLanguage(langChoice)
                     obj:SetTitle(translateUiStr(rec.enTitle, targetLang))
                 end)
             end
-            local isDynamic = (obj == StatusPara or obj == FoodInfoPara or obj == CrestStatusPara)
+            local isDynamic = (obj == StatusPara or obj == BossesStatusPara or obj == FoodInfoPara or obj == CrestStatusPara)
             if rec.enDesc and not isDynamic and obj.SetDesc then
                 pcall(function()
                     obj:SetDesc(translateUiStr(rec.enDesc, targetLang))
@@ -1088,6 +1167,9 @@ local function applyLanguage(langChoice)
     end
 
     if refreshTelemetryNow then pcall(refreshTelemetryNow) end
+    if formatBossesStatusDesc and BossesStatusPara then
+        pcall(function() BossesStatusPara:SetDesc(formatBossesStatusDesc()) end)
+    end
     if formatFoodInfoDesc and FoodInfoPara then
         pcall(function() FoodInfoPara:SetDesc(formatFoodInfoDesc()) end)
     end
@@ -1379,6 +1461,11 @@ SecBattle:Dropdown({
 -- =========================================================
 -- TAB 2: RAIDS & BOSSES
 -- =========================================================
+BossesStatusPara = TabBosses:Paragraph({
+    Title = "Bosses & Events Status",
+    Desc = "Scanning team power, cooldowns, Arena Season & Guild Boss...",
+})
+
 local SecRaid = TabBosses:Section({ Title = "Raid Automation", Opened = true })
 
 SecRaid:Dropdown({
@@ -3013,6 +3100,11 @@ refreshTelemetryNow = function()
                 CrestStatusPara:SetDesc(formatCrestStatusDesc())
             end)
         end
+        if formatBossesStatusDesc and BossesStatusPara then
+            pcall(function()
+                BossesStatusPara:SetDesc(formatBossesStatusDesc())
+            end)
+        end
     end
 end
 
@@ -3131,47 +3223,161 @@ spawnLoop(1.2, function() return (not State.autoAfkScheduler) and (State.autoSto
     end
 end)
 
--- Raid Loop
-spawnLoop(1.5, function() return (not State.autoAfkScheduler) and (State.autoSoloRaid or State.autoJoinRaid) end, function()
-    if BattleState.mode == "raid" and not BattleState.raidEnded then
-        return
+-- Raid, Rush, Elem, Dungeon, WorldBoss, Secret, Guild, Arena Shared Runners
+local lastWbCheckAt = 0
+local lastWbView = nil
+local lastGuildCache = nil
+local elemBossCooldownUntil = {}
+
+local function fetchWorldBossView(maxAgeSec)
+    local now = os.clock()
+    if lastWbView and (now - lastWbCheckAt) < (maxAgeSec or 5) then
+        return lastWbView
     end
-    local d = getData()
-    if State.autoSoloRaid then
-        if BattleState.raidEnded then
-            invokeRemote("Raid", "leave")
-            task.wait(0.6)
+    lastWbCheckAt = now
+    local res = invokeRemote("WorldBoss", "view")
+    if type(res) == "table" then
+        lastWbView = res
+    end
+    return res
+end
+
+local function prepareWavesEntry()
+    syncBattleModeFromGame()
+    if BattleState.storyEnded then
+        invokeRemote("Story", "leave")
+        BattleState.storyEnded = false
+        task.wait(0.35)
+    elseif BattleState.raidEnded then
+        invokeRemote("Raid", "leave")
+        BattleState.raidEnded = false
+        BattleState.raidLobby = false
+        task.wait(0.35)
+    elseif BattleState.rushEnded then
+        invokeRemote("Rush", "leave")
+        BattleState.rushEnded = false
+        task.wait(0.35)
+    elseif BattleState.elemEnded then
+        invokeRemote("Elem", "leave")
+        BattleState.elemEnded = false
+        task.wait(0.35)
+    elseif BattleState.dungeonEnded then
+        invokeRemote("Dungeon", "leave")
+        BattleState.dungeonEnded = false
+        task.wait(0.35)
+    elseif BattleState.gbossEnded then
+        invokeRemote("Guild", "bossquit")
+        BattleState.gbossEnded = false
+        task.wait(0.35)
+    elseif BattleState.arenaEnded then
+        invokeRemote((ArenaSeason and ArenaSeason.IsOn()) and "ArenaSeason" or "Arena", "leave")
+        BattleState.arenaEnded = false
+        task.wait(0.35)
+    end
+    syncBattleModeFromGame()
+    if BattleState.mode == "story" then
+        invokeRemote("Story", "leave")
+        BattleState.storyEnded = false
+        BattleState.mode = "waves"
+        task.wait(0.4)
+        syncBattleModeFromGame()
+    end
+    return BattleState.mode == "waves"
+end
+
+local function runSoloRaidStep(d)
+    d = d or getData()
+    syncBattleModeFromGame()
+    if BattleState.raidEnded then
+        invokeRemote("Raid", "leave")
+        BattleState.raidEnded = false
+        BattleState.raidLobby = false
+        task.wait(0.45)
+    end
+    if BattleState.mode == "raid" and not BattleState.raidLobby then
+        return false
+    end
+    local canRaid, whyRaid = checkRaidPower(d, State.raidBoss, State.raidDiff)
+    if not canRaid then
+        LastSkipReason = whyRaid
+        notifyOnce("raid_pw", "Solo Raid Blocked", whyRaid, 25)
+        return false
+    end
+    if not BattleState.raidLobby then
+        if not prepareWavesEntry() then
+            return false
         end
-        local canRaid, whyRaid = checkRaidPower(d, State.raidBoss, State.raidDiff)
-        if not canRaid then
-            LastSkipReason = whyRaid
-            return
-        end
-        local c = invokeRemote("Raid", "create", State.raidDiff, State.raidBoss)
+        local cmd = (State.raidBoss == "krampus") and "soloWinter" or "create"
+        local c = invokeRemote("Raid", cmd, State.raidDiff, State.raidBoss)
         if type(c) == "table" and c.ok then
-            task.wait(0.2)
-            invokeRemote("Raid", "start")
+            BattleState.raidLobby = true
+            task.wait(0.25)
+        else
+            local msg = tostring(type(c) == "table" and c.msg or "Cannot create Raid")
+            LastSkipReason = "Raid: " .. msg
+            ModeCooldownUntil["raid"] = os.clock() + 5
+            notifyOnce("raid_err", "Solo Raid", LastSkipReason, 20)
+            return false
         end
-    elseif State.autoJoinRaid then
-        if BattleState.raidEnded then
-            invokeRemote("Raid", "leave")
-            task.wait(0.6)
+    end
+    if BattleState.raidLobby or BattleState.mode == "raid" then
+        local sr = invokeRemote("Raid", "start")
+        if type(sr) == "table" and sr.ok then
+            BattleState.raidLobby = false
+            LastSkipReason = "Raid started"
+            return true
         end
-        local listRes = invokeRemote("Raid", "list")
-        if type(listRes) == "table" and type(listRes.parties) == "table" then
-            for _, p in ipairs(listRes.parties) do
-                if (not State.raidBoss or p.boss == State.raidBoss) and (not State.raidDiff or p.diff == State.raidDiff) then
-                    invokeRemote("Raid", "join", p.id)
-                    break
+        local msg = tostring(type(sr) == "table" and sr.msg or "Waiting to start")
+        LastSkipReason = "Raid lobby: " .. msg
+        local low = msg:lower()
+        if not (low:find("in %d") or low:find("wait") or low:find("soon")) then
+            BattleState.raidLobby = false
+            ModeCooldownUntil["raid"] = os.clock() + 4
+        end
+        return true
+    end
+    return false
+end
+
+local function runJoinRaidStep(d)
+    d = d or getData()
+    syncBattleModeFromGame()
+    if BattleState.raidEnded then
+        invokeRemote("Raid", "leave")
+        BattleState.raidEnded = false
+        BattleState.raidLobby = false
+        task.wait(0.45)
+    end
+    if BattleState.mode == "raid" then
+        return false
+    end
+    local canRaid, whyRaid = checkRaidPower(d, State.raidBoss, State.raidDiff)
+    if not canRaid then
+        LastSkipReason = whyRaid
+        return false
+    end
+    if not prepareWavesEntry() then
+        return false
+    end
+    local listRes = invokeRemote("Raid", "list")
+    if type(listRes) == "table" and type(listRes.parties) == "table" then
+        for _, p in ipairs(listRes.parties) do
+            if (not State.raidBoss or p.boss == State.raidBoss) and (not State.raidDiff or p.diff == State.raidDiff) then
+                local jr = invokeRemote("Raid", "join", p.id)
+                if type(jr) == "table" and jr.ok then
+                    LastSkipReason = "Joined Raid lobby"
+                    return true
                 end
             end
         end
+        LastSkipReason = "Join Raid: No matching public lobby"
     end
-end)
+    return false
+end
 
--- Boss Rush Loop
-spawnLoop(1.0, function() return (not State.autoAfkScheduler) and State.autoBossRush end, function()
-    local d = getData()
+local function runBossRushStep(d)
+    d = d or getData()
+    syncBattleModeFromGame()
     if BattleState.rushChoice then
         local nextIdx = BattleState.rushBossIndex + 1
         local canNext, whyNext = checkBossRushPower(d, nextIdx)
@@ -3182,45 +3388,408 @@ spawnLoop(1.0, function() return (not State.autoAfkScheduler) and State.autoBoss
             invokeRemote("Rush", "continue")
         end
         BattleState.rushChoice = false
-        return
+        return true
     end
     if BattleState.rushEnded then
         invokeRemote("Rush", "leave")
         BattleState.rushEnded = false
-        task.wait(0.5)
+        task.wait(0.45)
     end
-    if BattleState.mode ~= "rush" then
-        local canRush, whyRush = checkBossRushPower(d, 1)
-        if not canRush then
-            LastSkipReason = whyRush
-            return
-        end
-        local okRest, left = safeGameCall(BossRush.RestLeft, d.rushClearAt, getNow())
-        if okRest and (left or 0) <= 0 then
-            invokeRemote("Rush", "start", "bijuu")
-        end
+    if BattleState.mode == "rush" then
+        return false
     end
-end)
+    local okRest, left = safeGameCall(BossRush.RestLeft, d.rushClearAt, getNow())
+    if okRest and (tonumber(left) or 0) > 0 then
+        LastSkipReason = string.format("BossRush rest %dm %ds", math.floor(left / 60), math.floor(left % 60))
+        return false
+    end
+    local canRush, whyRush = checkBossRushPower(d, 1)
+    if not canRush then
+        LastSkipReason = whyRush
+        notifyOnce("rush_pw", "Boss Rush Blocked", whyRush .. " (Adjust Power Safety Check in Combat tab)", 25)
+        return false
+    end
+    if not prepareWavesEntry() then
+        return false
+    end
+    local rr = invokeRemote("Rush", "start", "bijuu")
+    if type(rr) == "table" and rr.ok then
+        LastSkipReason = "Boss Rush started"
+        return true
+    end
+    local msg = tostring(type(rr) == "table" and rr.msg or "Cannot start Boss Rush")
+    LastSkipReason = "BossRush: " .. msg
+    ModeCooldownUntil["rush"] = os.clock() + 8
+    notifyOnce("rush_err", "Boss Rush", LastSkipReason, 20)
+    return false
+end
 
--- Elemental Rush Loop
-spawnLoop(1.5, function() return (not State.autoAfkScheduler) and State.autoElemRush end, function()
+local function runElemRushBossStep(d, bossKey, checkDailyWins)
+    d = d or getData()
+    bossKey = bossKey or State.elemBoss
+    syncBattleModeFromGame()
     if BattleState.elemEnded then
         invokeRemote("Elem", "leave")
         BattleState.elemEnded = false
-        task.wait(0.5)
+        task.wait(0.45)
     end
-    if BattleState.mode ~= "elem" then
-        if State.autoPrepareElemTeam and buildElemRushTeamOnce then
-            pcall(buildElemRushTeamOnce, State.elemBoss, State.elemTeamSlot)
-        end
-        local d = getData()
-        local canEr, whyEr = checkElemRushPower(d, State.elemBoss)
-        if not canEr then
-            LastSkipReason = whyEr
-            return
-        end
-        invokeRemote("Elem", "start", State.elemBoss)
+    if BattleState.mode == "elem" then
+        return false
     end
+    local nowClock = os.clock()
+    if (elemBossCooldownUntil[bossKey] or 0) > nowClock then
+        return false
+    end
+    if checkDailyWins then
+        local okW, left = safeGameCall(ElemRush.WinsLeft, d, bossKey, getNow() / 86400)
+        if not okW or (tonumber(left) or 0) <= 0 then
+            return false
+        end
+    end
+    local okT0, curTeam0 = safeGameCall(ElemRush.TeamOf, d, bossKey)
+    local okOk0, curValid0 = safeGameCall(ElemRush.TeamOk, d, bossKey, Elements, curTeam0)
+    if State.autoPrepareElemTeam or checkDailyWins or not (okOk0 and curValid0) then
+        if buildElemRushTeamOnce then
+            local okB, bMsg = pcall(buildElemRushTeamOnce, bossKey, State.elemTeamSlot)
+            d = getData()
+        end
+    end
+    local okT, teamForBoss = safeGameCall(ElemRush.TeamOf, d, bossKey)
+    local okOk, teamValid = safeGameCall(ElemRush.TeamOk, d, bossKey, Elements, teamForBoss)
+    if not (okOk and teamValid) then
+        LastSkipReason = "ElemRush: No valid elemental team for " .. tostring(bossKey)
+        elemBossCooldownUntil[bossKey] = nowClock + 25
+        notifyOnce("elem_team", "Elemental Rush", LastSkipReason, 25)
+        return false
+    end
+    local canEr, whyEr = checkElemRushPower(d, bossKey, teamForBoss)
+    if not canEr then
+        LastSkipReason = whyEr
+        elemBossCooldownUntil[bossKey] = nowClock + 20
+        notifyOnce("elem_pw", "Elemental Rush Blocked", whyEr .. " (Set Power Safety Check = Disabled in Combat tab to force entry)", 25)
+        return false
+    end
+    if not prepareWavesEntry() then
+        return false
+    end
+    local er = invokeRemote("Elem", "start", bossKey)
+    if type(er) == "table" and er.ok then
+        LastSkipReason = "Elemental Rush: " .. tostring(bossKey)
+        return true
+    end
+    local msg = tostring(type(er) == "table" and er.msg or "Cannot start Elemental Rush")
+    LastSkipReason = "ElemRush: " .. msg
+    elemBossCooldownUntil[bossKey] = nowClock + 15
+    notifyOnce("elem_err", "Elemental Rush", LastSkipReason, 20)
+    return false
+end
+
+local function runDungeonSoloStep(d)
+    d = d or getData()
+    syncBattleModeFromGame()
+    if BattleState.dungeonEnded then
+        invokeRemote("Dungeon", "leave")
+        BattleState.dungeonEnded = false
+        task.wait(0.4)
+    end
+    if BattleState.mode == "dungeon" then
+        return false
+    end
+    local onCd, rem = isModeOnCooldown("dungeon")
+    if onCd then
+        LastSkipReason = string.format("Dungeon cooldown %ds", rem)
+        return false
+    end
+    if not prepareWavesEntry() then
+        return false
+    end
+    local res = invokeRemote("Dungeon", "solo", nil)
+    if type(res) == "table" and res.ok then
+        if res.party then
+            invokeRemote("Dungeon", "begin", nil)
+        end
+        LastSkipReason = "Dungeon entered"
+        return true
+    end
+    local msg = tostring(type(res) == "table" and res.msg or "Dungeon unavailable")
+    LastSkipReason = "Dungeon: " .. msg
+    ModeCooldownUntil["dungeon"] = os.clock() + (msg:lower():find("coming soon") and 45 or 10)
+    notifyOnce("dg_err", "Solo Dungeon", LastSkipReason, 30)
+    return false
+end
+
+local function runWorldBossStep(d)
+    d = d or getData()
+    syncBattleModeFromGame()
+    if BattleState.mode ~= "waves" and BattleState.mode ~= "story" then
+        return false
+    end
+    local wb = fetchWorldBossView(5.0)
+    local ready, info = checkWorldBossReady(d, wb)
+    if not ready then
+        LastSkipReason = info
+        return false
+    end
+    if not prepareWavesEntry() then
+        return false
+    end
+    local res = invokeRemote("WorldBoss", "fight")
+    if type(res) == "table" and res.ok then
+        LastWbEpochTried = info
+        if State.worldBossRunPolicy == "Cooldown Re-Entry (3m)" then
+            ModeCooldownUntil["worldboss"] = os.clock() + 180
+        end
+        LastSkipReason = "Entered World Boss"
+        return true
+    end
+    local msg = tostring(type(res) == "table" and res.msg or "Cannot enter World Boss")
+    LastSkipReason = "WB: " .. msg
+    ModeCooldownUntil["worldboss"] = os.clock() + 15
+    return false
+end
+
+local function runGuildStep(d, allowStartBoss)
+    d = d or getData()
+    if type(d.guild) ~= "string" or d.guild == "" then
+        return false
+    end
+    if BattleState.gbossEnded then
+        invokeRemote("Guild", "bossquit")
+        BattleState.gbossEnded = false
+        task.wait(0.35)
+    end
+    local view = invokeRemote("Guild", "view")
+    if type(view) ~= "table" or not view.ok then
+        return false
+    end
+    lastGuildCache = view
+    if view.checked == false then
+        invokeRemote("Guild", "checkin")
+    end
+    local g = view.guild
+    if type(g) ~= "table" then
+        return false
+    end
+    if type(g.chest) == "table" and g.chest.claim == true then
+        invokeRemote("Guild", "claim")
+    end
+    local qList = (type(g.quests) == "table" and type(g.quests.list) == "table") and g.quests.list or {}
+    for _, q in ipairs(qList) do
+        if (tonumber(q.have) or 0) >= (tonumber(q.goal) or 1) and not q.got then
+            invokeRemote("Guild", "quest", q.id)
+        end
+    end
+    for _, m in ipairs(g.milestones or {}) do
+        if (tonumber(m.have) or 0) >= (tonumber(m.goal) or 1) and not m.got then
+            invokeRemote("Guild", "milestone", m.id)
+        end
+    end
+    local boss = g.boss
+    if type(boss) == "table" then
+        if boss.claim == true then
+            invokeRemote("Guild", "bossclaim")
+        end
+        if allowStartBoss and (tonumber(boss.tries) or 0) > 0 and not boss.dead and not isModeOnCooldown("gboss") then
+            syncBattleModeFromGame()
+            if BattleState.mode == "waves" or BattleState.mode == "story" then
+                if prepareWavesEntry() then
+                    local bs = invokeRemote("Guild", "bossstart")
+                    if type(bs) == "table" and bs.ok then
+                        LastSkipReason = "Guild Boss started"
+                        return true
+                    end
+                    ModeCooldownUntil["gboss"] = os.clock() + 12
+                end
+            end
+        end
+    end
+    return false
+end
+
+local function runArenaStep(d)
+    d = d or getData()
+    syncBattleModeFromGame()
+    local isSeasonOn = ArenaSeason and ArenaSeason.IsOn and ArenaSeason.IsOn()
+    local arenaRemote = isSeasonOn and "ArenaSeason" or "Arena"
+    if BattleState.arenaEnded then
+        invokeRemote(arenaRemote, "leave")
+        BattleState.arenaEnded = false
+        task.wait(0.4)
+    end
+    if isModeOnCooldown("arena") then
+        return false
+    end
+    if BattleState.mode ~= "waves" and BattleState.mode ~= "story" then
+        return false
+    end
+    if isSeasonOn then
+        if ArenaSeason.LevelOk and not ArenaSeason.LevelOk(d) then
+            LastSkipReason = "Arena requires Lv " .. tostring(ArenaSeason.MinLevel or 25)
+            ModeCooldownUntil["arena"] = os.clock() + 60
+            notifyOnce("arena_lv", "Auto Arena", LastSkipReason, 45)
+            return false
+        end
+        local openRes = invokeRemote("ArenaSeason", "open")
+        local save = (type(openRes) == "table" and openRes.ar) or d.ar
+        if type(save) == "table" and ArenaSeason.Tickets then
+            local okTk, tks = safeGameCall(ArenaSeason.Tickets, save, getNow())
+            if okTk and (tonumber(tks) or 0) <= 0 then
+                LastSkipReason = "Arena: 0 tickets left"
+                ModeCooldownUntil["arena"] = os.clock() + 30
+                return false
+            end
+        end
+        local res = invokeRemote("ArenaSeason", "find")
+        if type(res) ~= "table" or not res.ok or type(res.list) ~= "table" or #res.list == 0 then
+            LastSkipReason = "Arena: " .. tostring(type(res) == "table" and res.msg or "No opponents")
+            ModeCooldownUntil["arena"] = os.clock() + 12
+            return false
+        end
+        local opps = {}
+        local sameMax = ArenaSeason.SamePlayerFights or 5
+        for _, o in ipairs(res.list) do
+            if type(o) == "table" and o.userId then
+                local fights = (type(save) == "table" and ArenaSeason.FightsAgainst) and select(2, safeGameCall(ArenaSeason.FightsAgainst, save, o.userId, getNow())) or 0
+                if (tonumber(fights) or 0) < sameMax then
+                    table.insert(opps, o)
+                end
+            end
+        end
+        if #opps == 0 then
+            local refRes = invokeRemote("ArenaSeason", "refresh")
+            ModeCooldownUntil["arena"] = os.clock() + 8
+            LastSkipReason = (type(refRes) == "table" and refRes.ok) and "Arena: Refreshed opponents" or "Arena: No eligible opponents"
+            return false
+        end
+        table.sort(opps, function(a, b)
+            return (tonumber(a.power) or 9e18) < (tonumber(b.power) or 9e18)
+        end)
+        if not prepareWavesEntry() then
+            return false
+        end
+        local fRes = invokeRemote("ArenaSeason", "fight", opps[1].userId)
+        if type(fRes) == "table" and fRes.ok then
+            LastSkipReason = string.format("Arena fight vs Pwr %s", tostring(math.floor(tonumber(opps[1].power) or 0)))
+            return true
+        end
+        LastSkipReason = "Arena: " .. tostring(type(fRes) == "table" and fRes.msg or "Fight refused")
+        ModeCooldownUntil["arena"] = os.clock() + 15
+        return false
+    else
+        local res = invokeRemote("Arena", "find")
+        if type(res) ~= "table" or not res.ok or type(res.list) ~= "table" or #res.list == 0 then
+            LastSkipReason = "Arena: " .. tostring(type(res) == "table" and res.msg or "No opponents")
+            ModeCooldownUntil["arena"] = os.clock() + 15
+            return false
+        end
+        local opps = table.clone(res.list)
+        table.sort(opps, function(a, b)
+            return (tonumber(a.power) or 9e18) < (tonumber(b.power) or 9e18)
+        end)
+        if opps[1] and opps[1].userId then
+            if not prepareWavesEntry() then
+                return false
+            end
+            local fRes = invokeRemote("Arena", "fight", opps[1].userId)
+            if type(fRes) == "table" and fRes.ok then
+                LastSkipReason = "Arena fight started"
+                return true
+            end
+        end
+        ModeCooldownUntil["arena"] = os.clock() + 15
+        return false
+    end
+end
+
+formatBossesStatusDesc = function()
+    local d = getData()
+    local tp = getTeamPower(d)
+    local ratio = getPowerRatio()
+    local pctText = (ratio <= 0) and "OFF" or string.format("%d%%", math.floor(ratio * 100 + 0.5))
+
+    local okRaidRec, raidRec = safeGameCall(Raid.Rec, State.raidBoss, State.raidDiff)
+    raidRec = (okRaidRec and tonumber(raidRec)) or 0
+    local raidReq = math.floor(raidRec * ratio)
+
+    local rushDef = getRushDef()
+    local okRushRec, rushRec = safeGameCall(BossRush.RecPower, rushDef, 1)
+    rushRec = (okRushRec and tonumber(rushRec)) or 0
+    local rushReq = math.floor(rushRec * ratio)
+    local okRest, restLeft = safeGameCall(BossRush.RestLeft, d.rushClearAt, getNow())
+    restLeft = (okRest and tonumber(restLeft)) or 0
+    local rushStr = (restLeft > 0) and string.format("%ds cd", math.ceil(restLeft)) or "Ready"
+
+    local okElemW, elemLeft = safeGameCall(ElemRush.WinsLeft, d, State.elemBoss, getNow() / 86400)
+    elemLeft = (okElemW and tonumber(elemLeft)) or 0
+    local elemReq = math.floor((tonumber(ElemRush.Rec) or 350000) * ratio)
+
+    local arenaStr = "Legacy"
+    if ArenaSeason and ArenaSeason.IsOn and ArenaSeason.IsOn() then
+        if ArenaSeason.LevelOk and not ArenaSeason.LevelOk(d) then
+            arenaStr = "Lv<" .. tostring(ArenaSeason.MinLevel or 25)
+        elseif type(d.ar) == "table" and ArenaSeason.Tickets then
+            local okTk, tks = safeGameCall(ArenaSeason.Tickets, d.ar, getNow())
+            arenaStr = string.format("%d tix", (okTk and tonumber(tks)) or 0)
+        else
+            arenaStr = "Season On"
+        end
+    end
+
+    local gTries = "?"
+    if type(lastGuildCache) == "table" and type(lastGuildCache.guild) == "table" and type(lastGuildCache.guild.boss) == "table" then
+        gTries = tostring(tonumber(lastGuildCache.guild.boss.tries) or 0)
+    elseif type(d.guild) ~= "string" or d.guild == "" then
+        gTries = "No Guild"
+    end
+
+    local wbStr = "Scanning"
+    if type(lastWbView) == "table" and lastWbView.ok then
+        if lastWbView.up and not lastWbView.dead then
+            wbStr = string.format("ALIVE (Min %d)", tonumber(State.minWorldBossPower) or 0)
+        else
+            local nx = tonumber(lastWbView.nextIn) or 0
+            wbStr = string.format("Wait %dm", math.ceil(nx / 60))
+        end
+    end
+
+    if State.uiLanguage == "Indonesia (ID)" then
+        return string.format(
+            "Mode: %s | Power Tim: %d | Safety Guard: %s\n" ..
+            "Raid Req: %d | Rush (%s) Req: %d | Elem (%d/3 left) Req: %d\n" ..
+            "Arena: %s | Guild Boss Sisa: %s | World Boss: %s\nStatus: %s",
+            string.upper(BattleState.mode), tp, pctText,
+            raidReq, rushStr, rushReq, elemLeft, elemReq,
+            arenaStr, gTries, wbStr, tostring(LastSkipReason)
+        )
+    end
+    return string.format(
+        "Mode: %s | Team Power: %d | Safety Guard: %s\n" ..
+        "Raid Req: %d | Rush (%s) Req: %d | Elem (%d/3 left) Req: %d\n" ..
+        "Arena: %s | Guild Boss Tries: %s | World Boss: %s\nStatus: %s",
+        string.upper(BattleState.mode), tp, pctText,
+        raidReq, rushStr, rushReq, elemLeft, elemReq,
+        arenaStr, gTries, wbStr, tostring(LastSkipReason)
+    )
+end
+
+-- Raid Loop (Standalone when AFK Scheduler is OFF)
+spawnLoop(1.4, function() return (not State.autoAfkScheduler) and (State.autoSoloRaid or State.autoJoinRaid) end, function()
+    local d = getData()
+    if State.autoSoloRaid then
+        runSoloRaidStep(d)
+    elseif State.autoJoinRaid then
+        runJoinRaidStep(d)
+    end
+end)
+
+-- Boss Rush Loop (Standalone when AFK Scheduler is OFF)
+spawnLoop(1.0, function() return (not State.autoAfkScheduler) and State.autoBossRush end, function()
+    runBossRushStep(getData())
+end)
+
+-- Elemental Rush Loop (Standalone when AFK Scheduler is OFF)
+spawnLoop(1.5, function() return (not State.autoAfkScheduler) and State.autoElemRush and (not State.autoElemAllDaily) end, function()
+    runElemRushBossStep(getData(), State.elemBoss, false)
 end)
 
 -- Dungeon Precision Engine
@@ -3231,20 +3800,16 @@ local handledChoiceFloor = nil
 spawnLoop(0.15, function()
     return State.autoDungeonPerfect or State.autoDungeonTurn or State.autoDungeonBoon or State.autoDungeonSolo
 end, function()
+    syncBattleModeFromGame()
     if State.autoDungeonSolo and (not State.autoAfkScheduler) and BattleState.mode ~= "dungeon" then
-        if BattleState.dungeonEnded then
-            invokeRemote("Dungeon", "leave")
-            BattleState.dungeonEnded = false
-            task.wait(0.4)
-        end
-        invokeRemote("Dungeon", "solo", 1)
-        task.wait(1.0)
+        runDungeonSoloStep(getData())
+        task.wait(0.8)
         return
     end
 
     if BattleState.mode ~= "dungeon" then return end
 
-    -- Auto Boon Picker
+    -- Auto Boon Picker (DungeonUI uses "boon", NOT "pick")
     local choice = BattleState.dungeonChoice
     if State.autoDungeonBoon and type(choice) == "table" and type(choice.options) == "table" and #choice.options > 0 then
         if handledChoiceFloor ~= choice.floor then
@@ -3263,7 +3828,7 @@ end, function()
                     bestIdx = i
                 end
             end
-            invokeRemote("Dungeon", "pick", bestIdx)
+            invokeRemote("Dungeon", "boon", bestIdx)
             BattleState.dungeonChoice = nil
         end
     end
@@ -3316,44 +3881,11 @@ end, function()
     end
 end)
 
--- World Boss, Secret Boss, Guild, Arena
-local lastWbCheckAt = 0
-local lastWbView = nil
-
-local function fetchWorldBossView(maxAgeSec)
-    local now = os.clock()
-    if lastWbView and (now - lastWbCheckAt) < (maxAgeSec or 5) then
-        return lastWbView
-    end
-    lastWbCheckAt = now
-    local res = invokeRemote("WorldBoss", "view")
-    if type(res) == "table" then
-        lastWbView = res
-    end
-    return res
-end
-
-spawnLoop(5.0, function() return (not State.autoAfkScheduler) and State.autoWorldBoss end, function()
-    if BattleState.mode == "waves" then
-        local d = getData()
-        local wb = fetchWorldBossView(5.0)
-        local ready, info = checkWorldBossReady(d, wb)
-        if not ready then
-            LastSkipReason = info
-            return
-        end
-        local res = invokeRemote("WorldBoss", "fight")
-        if type(res) == "table" and res.ok then
-            LastWbEpochTried = info
-            if State.worldBossRunPolicy == "Cooldown Re-Entry (3m)" then
-                ModeCooldownUntil["worldboss"] = os.clock() + 180
-            end
-            LastSkipReason = "Entered World Boss"
-        end
-    end
+spawnLoop(4.0, function() return (not State.autoAfkScheduler) and State.autoWorldBoss end, function()
+    runWorldBossStep(getData())
 end)
 
-spawnLoop(1.0, function() return (not State.autoAfkScheduler) and State.autoSecretBoss end, function()
+spawnLoop(1.0, function() return State.autoSecretBoss end, function()
     if BattleState.secretOffer and State.secretBossMode ~= "None" then
         local cmd = (State.secretBossMode == "Auto Fight") and "fight" or "ignore"
         invokeRemote("Secret", cmd)
@@ -3362,43 +3894,11 @@ spawnLoop(1.0, function() return (not State.autoAfkScheduler) and State.autoSecr
 end)
 
 spawnLoop(8.0, function() return State.autoGuildAll end, function()
-    local d = getData()
-    if type(d.guild) == "string" and d.guild ~= "" then
-        invokeRemote("Guild", "claim")
-        local view = invokeRemote("Guild", "view")
-        if type(view) == "table" and type(view.guild) == "table" then
-            for _, q in ipairs(view.quests or {}) do
-                if q.done and not q.claimed then
-                    invokeRemote("Guild", "quest", q.id)
-                end
-            end
-            for _, m in ipairs(view.milestones or {}) do
-                if m.done and not m.claimed then
-                    invokeRemote("Guild", "milestone", m.id)
-                end
-            end
-        end
-        invokeRemote("Guild", "bossclaim")
-        if (not State.autoAfkScheduler) and BattleState.mode == "waves" then
-            if type(view) == "table" and (tonumber(view.tries) or 1) > 0 and not view.dead then
-                invokeRemote("Guild", "bossstart")
-            end
-        end
-    end
+    runGuildStep(getData(), not State.autoAfkScheduler)
 end)
 
-spawnLoop(4.0, function() return State.autoArena end, function()
-    if BattleState.mode ~= "waves" then return end
-    local res = invokeRemote("Arena", "find")
-    if type(res) == "table" and type(res.list) == "table" and #res.list > 0 then
-        local opps = table.clone(res.list)
-        table.sort(opps, function(a, b)
-            return (tonumber(a.power) or 9e18) < (tonumber(b.power) or 9e18)
-        end)
-        if opps[1] and opps[1].userId then
-            invokeRemote("Arena", "fight", opps[1].userId)
-        end
-    end
+spawnLoop(4.0, function() return (not State.autoAfkScheduler) and State.autoArena end, function()
+    runArenaStep(getData())
 end)
 
 -- Team, Progression, Gacha, Ramen, Tavern Loops
@@ -4522,51 +5022,16 @@ spawnLoop(4.0, function() return State.autoSkillTree end, function()
 end)
 
 -- Elemental Rush Standalone Team Sync & Daily Multi-Boss Runner
-local elemBossCooldownUntil = {}
-
 spawnLoop(3.5, function() return State.autoPrepareElemTeam and (not State.autoElemAllDaily) end, function()
     pcall(buildElemRushTeamOnce, State.elemBoss, State.elemTeamSlot)
 end)
 
 spawnLoop(1.8, function() return (not State.autoAfkScheduler) and State.autoElemAllDaily end, function()
-    if BattleState.elemEnded then
-        invokeRemote("Elem", "leave")
-        BattleState.elemEnded = false
-        task.wait(0.5)
-    end
-    if BattleState.mode ~= "waves" then
-        return
-    end
     local d = getData()
-    local nowClock = os.clock()
     for _, bossKey in ipairs(ElemRush.List or {}) do
-        if (elemBossCooldownUntil[bossKey] or 0) <= nowClock then
-            local okW, left = safeGameCall(ElemRush.WinsLeft, d, bossKey, d.day)
-            if okW and (tonumber(left) or 0) > 0 then
-                local built = select(1, pcall(buildElemRushTeamOnce, bossKey, State.elemTeamSlot))
-                if built then
-                    local freshD = getData()
-                    local okT, teamForBoss = safeGameCall(ElemRush.TeamOf, freshD, bossKey)
-                    local okOk, teamValid = safeGameCall(ElemRush.TeamOk, freshD, bossKey, Elements, teamForBoss)
-                    if okOk and teamValid then
-                        local canEr, whyEr = checkElemRushPower(freshD, bossKey, teamForBoss)
-                        if canEr then
-                            local res = invokeRemote("Elem", "start", bossKey)
-                            if type(res) == "table" and not res.ok then
-                                elemBossCooldownUntil[bossKey] = nowClock + 25
-                            else
-                                task.wait(0.6)
-                                return
-                            end
-                        else
-                            LastSkipReason = whyEr
-                            elemBossCooldownUntil[bossKey] = nowClock + 20
-                        end
-                    else
-                        elemBossCooldownUntil[bossKey] = nowClock + 30
-                    end
-                end
-            end
+        if runElemRushBossStep(d, bossKey, true) then
+            task.wait(0.6)
+            return
         end
     end
 end)
@@ -4771,15 +5236,26 @@ end)
 
 -- AFK Master Scheduler (Multi-Mode Priority Orchestrator)
 local lastGuildSchedCheckAt = 0
-local lastElemSchedCooldown = {}
 
 local function hasReadySchedulerEvent(prof)
-    local doWorld = (prof == "All Daily & World Events" or prof == "World & Secret Boss Only")
-    local doGuild = (prof == "All Daily & World Events" or prof == "Guild & Elemental Rush Only")
-    local doRush = (prof == "All Daily & World Events")
-    local doElem = (prof == "All Daily & World Events" or prof == "Guild & Elemental Rush Only")
+    local doWorld = (prof == "All Daily & World Events" or prof == "World & Secret Boss Only") or State.autoWorldBoss
+    local doGuild = (prof == "All Daily & World Events" or prof == "Guild & Elemental Rush Only") or State.autoGuildAll
+    local doRush = (prof == "All Daily & World Events") or State.autoBossRush
+    local doElem = (prof == "All Daily & World Events" or prof == "Guild & Elemental Rush Only") or State.autoElemAllDaily or State.autoElemRush
     local d = getData()
 
+    if State.autoSoloRaid and checkRaidPower(d, State.raidBoss, State.raidDiff) then
+        return true
+    end
+    if State.autoJoinRaid and checkRaidPower(d, State.raidBoss, State.raidDiff) then
+        return true
+    end
+    if State.autoDungeonSolo and not isModeOnCooldown("dungeon") then
+        return true
+    end
+    if State.autoArena and not isModeOnCooldown("arena") and (not ArenaSeason or not ArenaSeason.IsOn() or not ArenaSeason.LevelOk or ArenaSeason.LevelOk(d)) then
+        return true
+    end
     if doWorld then
         local wb = fetchWorldBossView(6.0)
         if checkWorldBossReady(d, wb) then
@@ -4789,8 +5265,12 @@ local function hasReadySchedulerEvent(prof)
     if doGuild and type(d.guild) == "string" and d.guild ~= "" and not isModeOnCooldown("gboss") and (os.clock() - lastGuildSchedCheckAt) >= 18 then
         lastGuildSchedCheckAt = os.clock()
         local gv = invokeRemote("Guild", "view")
-        if type(gv) == "table" and (tonumber(gv.tries) or 0) > 0 and not gv.dead then
-            return true
+        if type(gv) == "table" then
+            lastGuildCache = gv
+            local boss = type(gv.guild) == "table" and gv.guild.boss or nil
+            if type(boss) == "table" and (tonumber(boss.tries) or 0) > 0 and not boss.dead then
+                return true
+            end
         end
     end
     if doRush then
@@ -4801,9 +5281,14 @@ local function hasReadySchedulerEvent(prof)
     end
     if doElem then
         local nowClock = os.clock()
+        if State.autoElemRush and (elemBossCooldownUntil[State.elemBoss] or 0) <= nowClock then
+            if checkElemRushPower(d, State.elemBoss) then
+                return true
+            end
+        end
         for _, bossKey in ipairs(ElemRush.List or {}) do
-            if (lastElemSchedCooldown[bossKey] or 0) <= nowClock then
-                local okW, left = safeGameCall(ElemRush.WinsLeft, d, bossKey, d.day)
+            if (elemBossCooldownUntil[bossKey] or 0) <= nowClock then
+                local okW, left = safeGameCall(ElemRush.WinsLeft, d, bossKey, getNow() / 86400)
                 if okW and (tonumber(left) or 0) > 0 then
                     local okT, teamForBoss = safeGameCall(ElemRush.TeamOf, d, bossKey)
                     local okOk, teamValid = safeGameCall(ElemRush.TeamOk, d, bossKey, Elements, teamForBoss)
@@ -4818,11 +5303,12 @@ local function hasReadySchedulerEvent(prof)
 end
 
 spawnLoop(1.5, function() return State.autoAfkScheduler end, function()
+    syncBattleModeFromGame()
     local prof = State.schedEventProfile or "All Daily & World Events"
-    local doWorld = (prof == "All Daily & World Events" or prof == "World & Secret Boss Only")
-    local doSecret = (prof == "All Daily & World Events" or prof == "World & Secret Boss Only")
-    local doGuild = (prof == "All Daily & World Events" or prof == "Guild & Elemental Rush Only")
-    local doRush = (prof == "All Daily & World Events")
+    local doWorld = (prof == "All Daily & World Events" or prof == "World & Secret Boss Only") or State.autoWorldBoss
+    local doSecret = (prof == "All Daily & World Events" or prof == "World & Secret Boss Only") or State.autoSecretBoss
+    local doGuild = (prof == "All Daily & World Events" or prof == "Guild & Elemental Rush Only") or State.autoGuildAll
+    local doRush = (prof == "All Daily & World Events") or State.autoBossRush
     local doElem = (prof == "All Daily & World Events" or prof == "Guild & Elemental Rush Only")
 
     -- 0. Handle Revive Offer or Ended Modals first
@@ -4867,6 +5353,7 @@ spawnLoop(1.5, function() return State.autoAfkScheduler end, function()
     elseif BattleState.raidEnded then
         invokeRemote("Raid", "leave")
         BattleState.raidEnded = false
+        BattleState.raidLobby = false
         task.wait(0.45)
         return
     elseif BattleState.rushChoice then
@@ -4896,6 +5383,16 @@ spawnLoop(1.5, function() return State.autoAfkScheduler end, function()
         BattleState.dungeonEnded = false
         task.wait(0.45)
         return
+    elseif BattleState.gbossEnded then
+        invokeRemote("Guild", "bossquit")
+        BattleState.gbossEnded = false
+        task.wait(0.45)
+        return
+    elseif BattleState.arenaEnded then
+        invokeRemote((ArenaSeason and ArenaSeason.IsOn()) and "ArenaSeason" or "Arena", "leave")
+        BattleState.arenaEnded = false
+        task.wait(0.45)
+        return
     end
 
     -- 1. Secret Boss Offer
@@ -4906,119 +5403,73 @@ spawnLoop(1.5, function() return State.autoAfkScheduler end, function()
         return
     end
 
+    -- Hold/continue pending Raid lobby
+    if BattleState.mode == "raid" and BattleState.raidLobby and State.autoSoloRaid then
+        runSoloRaidStep(getData())
+        return
+    end
+
     -- Do not interrupt non-waves/non-story active boss encounters
     if BattleState.mode ~= "waves" and BattleState.mode ~= "story" then
         return
     end
 
-    -- 2. World Boss (power-checked + once-per-spawn / defeat cooldown guarded)
-    if doWorld then
-        local d = getData()
-        local wb = fetchWorldBossView(6.0)
-        local wbReady, wbInfo = checkWorldBossReady(d, wb)
-        if wbReady then
-            if BattleState.mode == "story" then
-                invokeRemote("Story", "leave")
-                task.wait(0.45)
-            end
-            local res = invokeRemote("WorldBoss", "fight")
-            if type(res) == "table" and res.ok then
-                LastWbEpochTried = wbInfo
-                if State.worldBossRunPolicy == "Cooldown Re-Entry (3m)" then
-                    ModeCooldownUntil["worldboss"] = os.clock() + 180
-                end
-                LastSkipReason = "Entered World Boss"
+    local d = getData()
+
+    -- 2. World Boss
+    if doWorld and runWorldBossStep(d) then
+        task.wait(0.8)
+        return
+    end
+
+    -- 3. Guild Boss Daily Tries
+    if doGuild and type(d.guild) == "string" and d.guild ~= "" and (os.clock() - lastGuildSchedCheckAt) >= 18 then
+        lastGuildSchedCheckAt = os.clock()
+        if runGuildStep(d, true) then
+            task.wait(0.8)
+            return
+        end
+    end
+
+    -- 4. Boss Rush
+    if doRush and runBossRushStep(d) then
+        task.wait(0.8)
+        return
+    end
+
+    -- 5. Elemental Rush (Explicit Daily All / Selected Boss / Scheduler)
+    if State.autoElemAllDaily or doElem then
+        for _, bossKey in ipairs(ElemRush.List or {}) do
+            if runElemRushBossStep(d, bossKey, true) then
                 task.wait(0.8)
                 return
             end
-        elseif type(wb) == "table" and wb.ok and wb.up and not wb.dead then
-            LastSkipReason = wbInfo
         end
     end
-
-    -- Only switch into Timed Modes from Endless Waves
-    if BattleState.mode == "waves" then
-        local d = getData()
-
-        -- 3. Guild Boss Daily Tries
-        if doGuild and type(d.guild) == "string" and d.guild ~= "" and (os.clock() - lastGuildSchedCheckAt) >= 18 then
-            local gOnCd, gRem = isModeOnCooldown("gboss")
-            if not gOnCd then
-                lastGuildSchedCheckAt = os.clock()
-                local gv = invokeRemote("Guild", "view")
-                if type(gv) == "table" then
-                    if gv.claim then
-                        invokeRemote("Guild", "bossclaim")
-                    end
-                    if (tonumber(gv.tries) or 0) > 0 and not gv.dead then
-                        local bs = invokeRemote("Guild", "bossstart")
-                        if type(bs) == "table" and bs.ok then
-                            task.wait(0.8)
-                            return
-                        end
-                    end
-                end
-            else
-                LastSkipReason = string.format("GuildBoss cooldown %ds", gRem)
-            end
-        end
-
-        -- 4. Boss Rush Cooldown Ready + Power Verified
-        if doRush then
-            local okRest, left = safeGameCall(BossRush.RestLeft, d.rushClearAt, getNow())
-            if okRest and (tonumber(left) or 0) <= 0 then
-                local canRush, whyRush = checkBossRushPower(d, 1)
-                if canRush then
-                    local rr = invokeRemote("Rush", "start", "bijuu")
-                    if type(rr) == "table" and rr.ok then
-                        task.wait(0.8)
-                        return
-                    end
-                else
-                    LastSkipReason = whyRush
-                end
-            end
-        end
-
-        -- 5. Elemental Rush Daily Wins + Power Verified
-        if doElem then
-            local nowClock = os.clock()
-            for _, bossKey in ipairs(ElemRush.List or {}) do
-                if (lastElemSchedCooldown[bossKey] or 0) <= nowClock then
-                    local okW, left = safeGameCall(ElemRush.WinsLeft, d, bossKey, d.day)
-                    if okW and (tonumber(left) or 0) > 0 then
-                        local okBuild = select(1, pcall(buildElemRushTeamOnce, bossKey, State.elemTeamSlot))
-                        if okBuild then
-                            local freshD = getData()
-                            local okT, teamForBoss = safeGameCall(ElemRush.TeamOf, freshD, bossKey)
-                            local okOk, teamValid = safeGameCall(ElemRush.TeamOk, freshD, bossKey, Elements, teamForBoss)
-                            if okOk and teamValid then
-                                local canEr, whyEr = checkElemRushPower(freshD, bossKey, teamForBoss)
-                                if canEr then
-                                    local er = invokeRemote("Elem", "start", bossKey)
-                                    if type(er) == "table" and er.ok then
-                                        task.wait(0.8)
-                                        return
-                                    else
-                                        lastElemSchedCooldown[bossKey] = nowClock + 30
-                                    end
-                                else
-                                    LastSkipReason = whyEr
-                                    lastElemSchedCooldown[bossKey] = nowClock + 25
-                                end
-                            else
-                                lastElemSchedCooldown[bossKey] = nowClock + 30
-                            end
-                        else
-                            lastElemSchedCooldown[bossKey] = nowClock + 45
-                        end
-                    end
-                end
-            end
-        end
+    if State.autoElemRush and runElemRushBossStep(d, State.elemBoss, false) then
+        task.wait(0.8)
+        return
     end
 
-    -- 6. Primary Farm Fallback
+    -- 6. Explicit Raids & Bosses Toggles (Solo Raid, Join Raid, Dungeon, Arena)
+    if State.autoSoloRaid and runSoloRaidStep(d) then
+        task.wait(0.6)
+        return
+    end
+    if State.autoJoinRaid and runJoinRaidStep(d) then
+        task.wait(0.6)
+        return
+    end
+    if State.autoDungeonSolo and runDungeonSoloStep(d) then
+        task.wait(0.8)
+        return
+    end
+    if State.autoArena and runArenaStep(d) then
+        task.wait(0.8)
+        return
+    end
+
+    -- 7. Primary Farm Fallback
     local primary = State.schedPrimaryMode or "Endless Waves"
     if primary == "Selected Story" then
         if BattleState.mode ~= "story" then
@@ -5027,29 +5478,12 @@ spawnLoop(1.5, function() return State.autoAfkScheduler end, function()
             task.wait(0.8)
         end
     elseif primary == "Solo Raid" then
-        if BattleState.mode == "waves" then
-            local d = getData()
-            local canRaid, whyRaid = checkRaidPower(d, State.raidBoss, State.raidDiff)
-            if canRaid then
-                local c = invokeRemote("Raid", "create", State.raidDiff, State.raidBoss)
-                if type(c) == "table" and c.ok then
-                    task.wait(0.2)
-                    invokeRemote("Raid", "start")
-                    task.wait(0.8)
-                end
-            else
-                LastSkipReason = whyRaid
-            end
+        if runSoloRaidStep(d) then
+            task.wait(0.6)
         end
     elseif primary == "Solo Dungeon" then
-        if BattleState.mode == "waves" then
-            local dOnCd, dRem = isModeOnCooldown("dungeon")
-            if not dOnCd then
-                invokeRemote("Dungeon", "solo", 1)
-                task.wait(0.8)
-            else
-                LastSkipReason = string.format("Dungeon cooldown %ds", dRem)
-            end
+        if runDungeonSoloStep(d) then
+            task.wait(0.8)
         end
     end
 end)
