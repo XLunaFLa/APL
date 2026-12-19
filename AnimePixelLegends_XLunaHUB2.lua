@@ -56,9 +56,27 @@ local TokenShop = require(ReplicatedStorage.Shared.TokenShop)
 local Elements = require(ReplicatedStorage.Shared.Elements)
 local ServerClock = require(ReplicatedStorage.Shared.ServerClock)
 
-local PlayerData = require(ReplicatedStorage.Client.PlayerData)
-local Field = require(ReplicatedStorage.Client.Field)
-local BannerUI = require(ReplicatedStorage.Client.BannerUI)
+if not game:IsLoaded() then
+    game.Loaded:Wait()
+end
+
+local SharedFolder = ReplicatedStorage:WaitForChild("Shared", 15)
+local ClientFolder = ReplicatedStorage:WaitForChild("Client", 15)
+
+local function requireClientModule(name, fallbackName)
+    if not ClientFolder then return {} end
+    local screensFolder = ClientFolder:FindFirstChild("Screens")
+    local mod = ClientFolder:FindFirstChild(name)
+        or (screensFolder and screensFolder:FindFirstChild(name))
+        or (fallbackName and (ClientFolder:FindFirstChild(fallbackName) or (screensFolder and screensFolder:FindFirstChild(fallbackName))))
+    if not mod then return {} end
+    local ok, res = pcall(require, mod)
+    return (ok and type(res) == "table") and res or {}
+end
+
+local PlayerData = requireClientModule("PlayerData")
+local Field = requireClientModule("Field")
+local BannerUI = requireClientModule("BannerUI", "BannerScenes")
 
 restoreIdentity()
 
