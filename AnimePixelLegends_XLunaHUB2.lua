@@ -2760,6 +2760,9 @@ SecUtility:Toggle({
     Flag = "AntiAfk",
     Callback = function(v)
         State.antiAfk = v
+        if Sched.syncAntiAfk then
+            Sched.syncAntiAfk(v)
+        end
     end,
 })
 
@@ -3226,28 +3229,118 @@ disableAllFeatures = function()
     )
 end
 
--- Anti-AFK Connections & Loop
-trackConnection(LocalPlayer.Idled:Connect(function()
-    if State.antiAfk then
+-- Anti-AFK Connections, Input Pulse & Client Rejoin Guard
+do
+    local origAfkDue = nil
+    local hookedWithHookFn = false
+    local disabledClientConns = {}
+
+    local function pulseAntiAfk()
+        local cam = workspace.CurrentCamera
+        local cf = cam and cam.CFrame or CFrame.new()
         pcall(function()
             VirtualUser:CaptureController()
-            VirtualUser:ClickButton2(Vector2.new())
+            VirtualUser:Button2Down(Vector2.new(0, 0), cf)
+            task.wait(0.06)
+            VirtualUser:Button2Up(Vector2.new(0, 0), cf)
+            VirtualUser:ClickButton2(Vector2.new(0, 0), cf)
+        end)
+        pcall(function()
+            -- Triggers UserInputService.InputBegan without interfering with game controls
+            VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.F15, false, game)
+            task.wait(0.04)
+            VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.F15, false, game)
         end)
     end
-end))
 
-spawnLoop(40, function() return State.antiAfk end, function()
-    pcall(function()
-        VirtualUser:CaptureController()
-        VirtualUser:ClickButton2(Vector2.new())
+    if type(Defs) == "table" and type(Defs.AfkDue) == "function" then
+        origAfkDue = Defs.AfkDue
+        if type(hookfunction) == "function" then
+            local okH, prev = pcall(function()
+                local ref
+                ref = hookfunction(origAfkDue, function(...)
+                    if State.antiAfk then
+                        return false
+                    end
+                    return ref(...)
+                end)
+                return ref
+            end)
+            if okH and type(prev) == "function" then
+                origAfkDue = prev
+                hookedWithHookFn = true
+            end
+        end
+        if not hookedWithHookFn then
+            local rawAfkDue = origAfkDue
+            Defs.AfkDue = function(...)
+                if State.antiAfk then
+                    return false
+                end
+                return rawAfkDue(...)
+            end
+        end
+    end
+
+    Sched.syncAntiAfk = function(enabled)
+        if type(getconnections) == "function" then
+            if enabled then
+                for _, conn in ipairs(getconnections(LocalPlayer.Idled)) do
+                    local fn = conn.Function
+                    if fn and islclosure and islclosure(fn) then
+                        local okS, src = pcall(debug.info, fn, "s")
+                        if okS and type(src) == "string" and (src:find("PlayerScripts") or src:find("Client")) then
+                            pcall(function()
+                                if conn.Enabled ~= false then
+                                    conn:Disable()
+                                    table.insert(disabledClientConns, conn)
+                                end
+                            end)
+                        end
+                    end
+                end
+            else
+                for _, conn in ipairs(disabledClientConns) do
+                    pcall(function()
+                        if conn and conn.Enable then
+                            conn:Enable()
+                        end
+                    end)
+                end
+                table.clear(disabledClientConns)
+            end
+        end
+        if enabled then
+            task.spawn(pulseAntiAfk)
+        end
+    end
+
+    Sched.cleanupAntiAfk = function()
+        Sched.syncAntiAfk(false)
+        if origAfkDue then
+            if hookedWithHookFn and type(hookfunction) == "function" then
+                pcall(hookfunction, Defs.AfkDue, origAfkDue)
+            elseif type(Defs) == "table" then
+                Defs.AfkDue = origAfkDue
+            end
+            origAfkDue = nil
+        end
+    end
+
+    trackConnection(LocalPlayer.Idled:Connect(function()
+        if State.antiAfk then
+            pulseAntiAfk()
+        end
+    end))
+
+    spawnLoop(45, function() return State.antiAfk end, function()
+        pulseAntiAfk()
     end)
-    pcall(function()
-        -- Triggers UserInputService.InputBegan without interfering with game controls
-        VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.F15, false, game)
-        task.wait(0.05)
-        VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.F15, false, game)
-    end)
-end)
+
+    if State.antiAfk then
+        Sched.syncAntiAfk(true)
+    end
+end
 
 -- Power & Combat Readiness Guards (Shared Single Source of Truth)
 local function getTeamPower(d)
@@ -6501,6 +6594,9 @@ end
 -- Global Cleanup Hook
 getgenv().XLunaHUB_Cleanup = function()
     Running = false
+    if Sched.cleanupAntiAfk then
+        pcall(Sched.cleanupAntiAfk)
+    end
     for _, c in ipairs(Connections) do
         pcall(function() c:Disconnect() end)
     end
