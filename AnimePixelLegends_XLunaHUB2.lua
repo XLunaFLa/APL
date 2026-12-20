@@ -273,6 +273,7 @@ local Sched = {
     rushRetryAt = 0,
     wavesUntil = 0,
     lastGuildAt = 0,
+    storyDirty = false,
 }
 
 local SessionStats = {
@@ -1378,6 +1379,9 @@ SecScheduler:Dropdown({
     Flag = "SchedPrimaryMode",
     Callback = function(v)
         State.schedPrimaryMode = v
+        if v == "Selected Story" then
+            Sched.storyDirty = true
+        end
     end,
 })
 
@@ -1436,6 +1440,9 @@ SecScheduler:Toggle({
             Sched.storyRuns = 0
             Sched.wavesUntil = 0
             ModeCooldownUntil["raid"] = nil
+            if State.schedPrimaryMode == "Selected Story" or State.autoStory then
+                Sched.storyDirty = true
+            end
         end
     end,
 })
@@ -1450,6 +1457,7 @@ SecStory:Dropdown({
     Flag = "StoryChapter",
     Callback = function(v)
         State.storyChapter = ChapterByName[v] or 1
+        Sched.storyDirty = true
     end,
 })
 
@@ -1460,6 +1468,7 @@ SecStory:Dropdown({
     Flag = "StoryStage",
     Callback = function(v)
         State.storyStage = tonumber(v:match("%d+")) or 1
+        Sched.storyDirty = true
     end,
 })
 
@@ -1470,6 +1479,7 @@ SecStory:Dropdown({
     Flag = "StoryDiff",
     Callback = function(v)
         State.storyDiff = StoryDiffByName[v] or 1
+        Sched.storyDirty = true
     end,
 })
 
@@ -1492,6 +1502,9 @@ SecStory:Toggle({
     Flag = "AutoStory",
     Callback = function(v)
         State.autoStory = v
+        if v then
+            Sched.storyDirty = true
+        end
     end,
 })
 
@@ -3606,8 +3619,8 @@ end)
 Sched.resolveStoryTarget = function(d, advance, forceHighest)
     d = d or getData()
     local perCh = Story.PerChapter or 5
-    local primary = State.schedPrimaryMode or "Endless Waves"
-    if forceHighest or primary == "Auto Story (Continue Highest)" then
+    local maxStage = Story.Count or 65
+    if forceHighest then
         if advance and BattleState.storyLastStage and BattleState.storyLastDiff and Story.AfterWin then
             local okA, nStage, nDiff = safeGameCall(Story.AfterWin, d, BattleState.storyLastStage, BattleState.storyLastDiff)
             if okA and tonumber(nStage) and tonumber(nDiff) then
@@ -3622,72 +3635,119 @@ Sched.resolveStoryTarget = function(d, advance, forceHighest)
         end
     end
 
-    local stageN = math.max(1, (State.storyChapter - 1) * perCh + State.storyStage)
     local diff = math.max(1, tonumber(State.storyDiff) or 1)
-    if advance and (State.storyMode or "Next Stage") == "Next Stage" then
-        if Story.AfterWin then
-            local okA, nStage, nDiff = safeGameCall(Story.AfterWin, d, stageN, diff)
-            if okA and tonumber(nStage) and tonumber(nDiff) then
-                stageN, diff = math.floor(nStage), math.floor(nDiff)
+    if Story.DiffUnlocked then
+        local okDU, diffOk = safeGameCall(Story.DiffUnlocked, d, diff)
+        if okDU and not diffOk then
+            for di = diff - 1, 1, -1 do
+                local okD2, ok2 = safeGameCall(Story.DiffUnlocked, d, di)
+                if okD2 and ok2 then
+                    diff = di
+                    LastSkipReason = string.format("Story diff locked -> %s", tostring(StoryDiffNames[di] or di))
+                    break
+                end
             end
-        elseif stageN + 1 <= (Story.Count or 65) then
-            stageN += 1
         end
     end
 
-    -- Never try to launch a locked difficulty/stage (falls back to Continue(d))
-    local okDU, diffOk = safeGameCall(Story.DiffUnlocked, d, diff)
+    local stageN = math.clamp(math.max(1, (State.storyChapter - 1) * perCh + State.storyStage), 1, maxStage)
     local okP, prog = safeGameCall(Story.Prog, d, diff)
-    local okSU, stageOk = safeGameCall(Story.Unlocked, prog, stageN)
-    if (okDU and not diffOk) or (okSU and not stageOk) then
-        if Story.Continue then
-            local okC, cDiff, cStage = safeGameCall(Story.Continue, d)
-            if okC and tonumber(cStage) and tonumber(cDiff) then
-                LastSkipReason = "Story synced to highest unlocked"
-                return math.floor(cStage), math.floor(cDiff)
+    if not okP or type(prog) ~= "table" then
+        prog = nil
+    end
+
+    if advance and (State.storyMode or "Next Stage") == "Next Stage" then
+        local nextS = stageN + 1
+        if nextS <= maxStage and Story.Stage and Story.Stage(nextS) then
+            local okN, nextOk = safeGameCall(Story.Unlocked, prog, nextS)
+            if (not okN) or nextOk then
+                stageN = nextS
             end
         end
     end
+
+    if prog and Story.Unlocked then
+        local okSU, stageOk = safeGameCall(Story.Unlocked, prog, stageN)
+        if okSU and not stageOk then
+            local fallbackS = 1
+            for s = stageN - 1, 1, -1 do
+                local okS2, sOk2 = safeGameCall(Story.Unlocked, prog, s)
+                if okS2 and sOk2 then
+                    fallbackS = s
+                    break
+                end
+            end
+            stageN = fallbackS
+            LastSkipReason = string.format("Stage locked -> %d-%d", math.floor((stageN - 1) / perCh) + 1, ((stageN - 1) % perCh) + 1)
+        end
+    end
+
     return stageN, diff
+end
+
+Sched.needsSelectedStorySwitch = function(forceHighest)
+    if forceHighest then return false end
+    if BattleState.mode ~= "story" then return false end
+    if Sched.storyDirty then return true end
+    local perCh = Story.PerChapter or 5
+    local wantedStage = math.clamp(math.max(1, (State.storyChapter - 1) * perCh + State.storyStage), 1, Story.Count or 65)
+    local wantedDiff = math.max(1, tonumber(State.storyDiff) or 1)
+    if BattleState.storyLastStage and BattleState.storyLastStage ~= wantedStage then
+        return true
+    end
+    if BattleState.storyLastDiff and BattleState.storyLastDiff ~= wantedDiff then
+        return true
+    end
+    return false
 end
 
 Sched.enterStoryStep = function(d, advance, forceHighest)
     d = d or getData()
     local perCh = Story.PerChapter or 5
     local stageN, diff = Sched.resolveStoryTarget(d, advance, forceHighest)
-    State.storyChapter = math.floor((stageN - 1) / perCh) + 1
-    State.storyStage = ((stageN - 1) % perCh) + 1
-    State.storyDiff = diff
+    if not forceHighest then
+        State.storyChapter = math.floor((stageN - 1) / perCh) + 1
+        State.storyStage = ((stageN - 1) % perCh) + 1
+        State.storyDiff = diff
+    end
     local res = invokeRemote("Story", "start", stageN, diff)
     if type(res) == "table" and res.ok then
         BattleState.storyEnded = false
         BattleState.mode = "story"
-        LastSkipReason = string.format("Story %d-%d (%s)", State.storyChapter, State.storyStage, tostring(StoryDiffNames[diff] or diff))
+        BattleState.storyLastStage = stageN
+        BattleState.storyLastDiff = diff
+        Sched.storyDirty = false
+        LastSkipReason = string.format("Story %d-%d (%s)", math.floor((stageN - 1) / perCh) + 1, ((stageN - 1) % perCh) + 1, tostring(StoryDiffNames[diff] or diff))
         return true
     end
     local msg = tostring(type(res) == "table" and res.msg or "")
-    if msg:lower():find("finish") then
+    local mLow = msg:lower()
+    if BattleState.mode == "story" or mLow:find("finish") or mLow:find("fight") or mLow:find("wait") then
         invokeRemote("Story", "leave")
-        task.wait(0.25)
+        task.wait(0.45)
         res = invokeRemote("Story", "start", stageN, diff)
         if type(res) == "table" and res.ok then
             BattleState.storyEnded = false
             BattleState.mode = "story"
-            LastSkipReason = string.format("Story %d-%d (%s)", State.storyChapter, State.storyStage, tostring(StoryDiffNames[diff] or diff))
+            BattleState.storyLastStage = stageN
+            BattleState.storyLastDiff = diff
+            Sched.storyDirty = false
+            LastSkipReason = string.format("Story %d-%d (%s)", math.floor((stageN - 1) / perCh) + 1, ((stageN - 1) % perCh) + 1, tostring(StoryDiffNames[diff] or diff))
             return true
         end
+        msg = tostring(type(res) == "table" and res.msg or msg)
     end
-    if Story.Continue then
+    if forceHighest and Story.Continue then
         local okC, cDiff, cStage = safeGameCall(Story.Continue, d)
         if okC and tonumber(cStage) and tonumber(cDiff) and (cStage ~= stageN or cDiff ~= diff) then
             local res2 = invokeRemote("Story", "start", cStage, cDiff)
             if type(res2) == "table" and res2.ok then
-                State.storyChapter = math.floor((cStage - 1) / perCh) + 1
-                State.storyStage = ((cStage - 1) % perCh) + 1
-                State.storyDiff = cDiff
                 BattleState.storyEnded = false
                 BattleState.mode = "story"
-                LastSkipReason = string.format("Story %d-%d (%s)", State.storyChapter, State.storyStage, tostring(StoryDiffNames[cDiff] or cDiff))
+                BattleState.storyLastStage = cStage
+                BattleState.storyLastDiff = cDiff
+                Sched.storyDirty = false
+                LastSkipReason = string.format("Story %d-%d (%s)", math.floor((cStage - 1) / perCh) + 1, ((cStage - 1) % perCh) + 1, tostring(StoryDiffNames[cDiff] or cDiff))
                 return true
             end
         end
@@ -3701,7 +3761,7 @@ end
 spawnLoop(1.2, function() return (not State.autoAfkScheduler) and (State.autoStory or State.autoReturnWaves) end, function()
     if State.autoStory then
         syncBattleModeFromGame()
-        if BattleState.mode ~= "story" or BattleState.storyEnded then
+        if BattleState.mode ~= "story" or BattleState.storyEnded or Sched.needsSelectedStorySwitch(false) then
             local advance = BattleState.storyEnded and BattleState.storyWin and (State.storyMode == "Next Stage")
             Sched.enterStoryStep(getData(), advance, false)
             task.wait(0.8)
@@ -6258,7 +6318,9 @@ spawnLoop(1.5, function() return State.autoAfkScheduler end, function()
         end
         if storyWanted and not wantYield then
             Sched.storyRuns += 1
-            if Sched.enterStoryStep(d, BattleState.storyWin, cfg.primary == "Auto Story (Continue Highest)") then
+            local forceH = (cfg.primary == "Auto Story (Continue Highest)")
+            local adv = BattleState.storyWin and (forceH or State.storyMode == "Next Stage")
+            if Sched.enterStoryStep(d, adv, forceH) then
                 task.wait(0.6)
                 return
             end
@@ -6346,6 +6408,12 @@ spawnLoop(1.5, function() return State.autoAfkScheduler end, function()
             return
         end
         if BattleState.mode == "story" and (isStoryPrimary(cfg.primary) or State.autoStory) then
+            local forceH = (cfg.primary == "Auto Story (Continue Highest)")
+            if Sched.needsSelectedStorySwitch(forceH) then
+                Sched.enterStoryStep(d, false, false)
+                task.wait(0.6)
+                return
+            end
             -- Let current Story stage finish before rotating
             return
         end
@@ -6368,6 +6436,12 @@ spawnLoop(1.5, function() return State.autoAfkScheduler end, function()
 
     -- 3B. Priority Sweep Profiles (All Daily / World&Secret / Guild&Elem / Primary Only)
     if BattleState.mode == "story" and isStoryPrimary(cfg.primary) then
+        local forceH = (cfg.primary == "Auto Story (Continue Highest)")
+        if Sched.needsSelectedStorySwitch(forceH) then
+            Sched.enterStoryStep(d, false, false)
+            task.wait(0.6)
+            return
+        end
         -- Wait for Story stage completion unless World Boss already interrupted above
         return
     end
