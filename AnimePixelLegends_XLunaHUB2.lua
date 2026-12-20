@@ -195,6 +195,9 @@ local BattleState = {
     raw = nil,
     inFight = false,
     storyEnded = false,
+    storyLastStage = nil,
+    storyLastDiff = nil,
+    storyWin = false,
     raidEnded = false,
     raidLobby = false,
     raidReplayId = nil,
@@ -264,6 +267,13 @@ local ActiveRun = {
 local ModeCooldownUntil = {}
 local LastSkipReason = "Ready"
 local LastWbEpochTried = nil
+local Sched = {
+    cursor = 1,
+    storyRuns = 0,
+    rushRetryAt = 0,
+    wavesUntil = 0,
+    lastGuildAt = 0,
+}
 
 local SessionStats = {
     startedAt = os.clock(),
@@ -317,6 +327,10 @@ trackConnection(Net.Event("Battle").OnClientEvent:Connect(function(kind, payload
         end
         BattleState.raidLobby = (newMode == "raid" and payload.state == "lobby")
         BattleState.mode = newMode
+        if type(payload.story) == "table" then
+            BattleState.storyLastStage = tonumber(payload.story.stage) or BattleState.storyLastStage
+            BattleState.storyLastDiff = tonumber(payload.story.diff) or BattleState.storyLastDiff
+        end
         if newMode ~= prevMode then
             if newMode == "waves" and prevMode ~= "waves" and prevMode ~= "story" then
                 local runDur = os.clock() - (ActiveRun.startedAt or os.clock())
@@ -336,6 +350,9 @@ trackConnection(Net.Event("Battle").OnClientEvent:Connect(function(kind, payload
         end
     elseif kind == "storyend" then
         BattleState.storyEnded = true
+        BattleState.storyLastStage = (type(payload) == "table" and tonumber(payload.stage)) or BattleState.storyLastStage
+        BattleState.storyLastDiff = (type(payload) == "table" and tonumber(payload.diff)) or BattleState.storyLastDiff
+        BattleState.storyWin = not (type(payload) == "table" and payload.win == false)
         BattleState.inFight = false
         BattleState.lastEndAt = os.clock()
         SessionStats.battlesCleared += 1
@@ -362,6 +379,10 @@ trackConnection(Net.Event("Battle").OnClientEvent:Connect(function(kind, payload
         BattleState.rushBossIndex = 0
         BattleState.inFight = false
         BattleState.lastEndAt = os.clock()
+        local isFullWin = (type(payload) == "table" and payload.result == "win")
+        if not isFullWin then
+            Sched.rushRetryAt = os.clock() + 900
+        end
     elseif kind == "erushend" then
         BattleState.elemEnded = true
         BattleState.inFight = false
@@ -652,7 +673,7 @@ local State = {
     -- AFK Scheduler & Power Guard
     autoAfkScheduler = false,
     schedPrimaryMode = "Endless Waves",
-    schedEventProfile = "All Daily & World Events",
+    schedEventProfile = "Balanced Progress (All Modes)",
     powerSafetyMode = "Balanced (75% Recommended)",
     defeatCooldownSec = 180,
     minWorldBossPower = 100000,
@@ -907,7 +928,7 @@ local LangMap_EN_ID = {
     ["Power Safety Check"] = "Cek Keamanan Power Tim",
     ["Defeat / Wipe Cooldown"] = "Cooldown Saat Kalah / Wipe",
     ["Enable AFK Master Scheduler"] = "Aktifkan AFK Master Scheduler",
-    ["Orchestrates World Boss > Secret Boss > Guild Boss > Boss Rush > Elemental Rush > Primary Farm"] = "Atur urutan AFK otomatis: World Boss > Secret Boss > Guild Boss > Boss Rush > Elemental Rush > Farm Utama",
+    ["Fairly rotates all active progress (Story, Krampus/Raid, Guild, Arena, Elem, Rush) + World/Secret Boss & Fallback"] = "Rotasi adil semua progres aktif (Story, Krampus/Raid, Guild, Arena, Elem, Rush) + World/Secret Boss & Fallback",
     ["Story & Endless Waves"] = "Story & Endless Waves",
     ["Story Chapter"] = "Chapter Story",
     ["Story Stage"] = "Stage Story",
@@ -1344,9 +1365,16 @@ local SecScheduler = TabCombat:Section({ Title = "AFK Master Scheduler", Opened 
 
 SecScheduler:Dropdown({
     Title = "Primary Farm Fallback",
-    Values = { "Endless Waves", "Selected Story", "Solo Raid", "Solo Dungeon" },
+    Values = {
+        "Endless Waves",
+        "Auto Story (Continue Highest)",
+        "Selected Story",
+        "Krampus Winter Raid",
+        "Solo Raid",
+        "Solo Dungeon",
+    },
     Value = "Endless Waves",
-    MenuWidth = 220,
+    MenuWidth = 240,
     Flag = "SchedPrimaryMode",
     Callback = function(v)
         State.schedPrimaryMode = v
@@ -1356,13 +1384,14 @@ SecScheduler:Dropdown({
 SecScheduler:Dropdown({
     Title = "Event Schedule Profile",
     Values = {
+        "Balanced Progress (All Modes)",
         "All Daily & World Events",
         "World & Secret Boss Only",
         "Guild & Elemental Rush Only",
         "Primary Farm Only",
     },
-    Value = "All Daily & World Events",
-    MenuWidth = 240,
+    Value = "Balanced Progress (All Modes)",
+    MenuWidth = 250,
     Flag = "SchedEventProfile",
     Callback = function(v)
         State.schedEventProfile = v
@@ -1397,11 +1426,17 @@ SecScheduler:Dropdown({
 
 SecScheduler:Toggle({
     Title = "Enable AFK Master Scheduler",
-    Desc = "Orchestrates World Boss > Secret Boss > Guild Boss > Boss Rush > Elemental Rush > Primary Farm",
+    Desc = "Fairly rotates all active progress (Story, Krampus/Raid, Guild, Arena, Elem, Rush) + World/Secret Boss & Fallback",
     Value = false,
     Flag = "AutoAfkScheduler",
     Callback = function(v)
         State.autoAfkScheduler = v
+        if v then
+            Sched.cursor = 1
+            Sched.storyRuns = 0
+            Sched.wavesUntil = 0
+            ModeCooldownUntil["raid"] = nil
+        end
     end,
 })
 
@@ -1651,6 +1686,10 @@ SecRush:Toggle({
     Flag = "AutoBossRush",
     Callback = function(v)
         State.autoBossRush = v
+        if v then
+            Sched.rushRetryAt = 0
+            ModeCooldownUntil["rush"] = nil
+        end
     end,
 })
 
@@ -3563,21 +3602,109 @@ spawnLoop(0.8, function() return State.autoReviveToken or State.autoRetryDefeat 
     end
 end)
 
--- Story & Waves Loop
+-- Story Resolver & Standalone Story/Waves Loop
+Sched.resolveStoryTarget = function(d, advance, forceHighest)
+    d = d or getData()
+    local perCh = Story.PerChapter or 5
+    local primary = State.schedPrimaryMode or "Endless Waves"
+    if forceHighest or primary == "Auto Story (Continue Highest)" then
+        if advance and BattleState.storyLastStage and BattleState.storyLastDiff and Story.AfterWin then
+            local okA, nStage, nDiff = safeGameCall(Story.AfterWin, d, BattleState.storyLastStage, BattleState.storyLastDiff)
+            if okA and tonumber(nStage) and tonumber(nDiff) then
+                return math.floor(nStage), math.floor(nDiff)
+            end
+        end
+        if Story.Continue then
+            local okC, cDiff, cStage = safeGameCall(Story.Continue, d)
+            if okC and tonumber(cStage) and tonumber(cDiff) then
+                return math.floor(cStage), math.floor(cDiff)
+            end
+        end
+    end
+
+    local stageN = math.max(1, (State.storyChapter - 1) * perCh + State.storyStage)
+    local diff = math.max(1, tonumber(State.storyDiff) or 1)
+    if advance and (State.storyMode or "Next Stage") == "Next Stage" then
+        if Story.AfterWin then
+            local okA, nStage, nDiff = safeGameCall(Story.AfterWin, d, stageN, diff)
+            if okA and tonumber(nStage) and tonumber(nDiff) then
+                stageN, diff = math.floor(nStage), math.floor(nDiff)
+            end
+        elseif stageN + 1 <= (Story.Count or 65) then
+            stageN += 1
+        end
+    end
+
+    -- Never try to launch a locked difficulty/stage (falls back to Continue(d))
+    local okDU, diffOk = safeGameCall(Story.DiffUnlocked, d, diff)
+    local okP, prog = safeGameCall(Story.Prog, d, diff)
+    local okSU, stageOk = safeGameCall(Story.Unlocked, prog, stageN)
+    if (okDU and not diffOk) or (okSU and not stageOk) then
+        if Story.Continue then
+            local okC, cDiff, cStage = safeGameCall(Story.Continue, d)
+            if okC and tonumber(cStage) and tonumber(cDiff) then
+                LastSkipReason = "Story synced to highest unlocked"
+                return math.floor(cStage), math.floor(cDiff)
+            end
+        end
+    end
+    return stageN, diff
+end
+
+Sched.enterStoryStep = function(d, advance, forceHighest)
+    d = d or getData()
+    local perCh = Story.PerChapter or 5
+    local stageN, diff = Sched.resolveStoryTarget(d, advance, forceHighest)
+    State.storyChapter = math.floor((stageN - 1) / perCh) + 1
+    State.storyStage = ((stageN - 1) % perCh) + 1
+    State.storyDiff = diff
+    local res = invokeRemote("Story", "start", stageN, diff)
+    if type(res) == "table" and res.ok then
+        BattleState.storyEnded = false
+        BattleState.mode = "story"
+        LastSkipReason = string.format("Story %d-%d (%s)", State.storyChapter, State.storyStage, tostring(StoryDiffNames[diff] or diff))
+        return true
+    end
+    local msg = tostring(type(res) == "table" and res.msg or "")
+    if msg:lower():find("finish") then
+        invokeRemote("Story", "leave")
+        task.wait(0.25)
+        res = invokeRemote("Story", "start", stageN, diff)
+        if type(res) == "table" and res.ok then
+            BattleState.storyEnded = false
+            BattleState.mode = "story"
+            LastSkipReason = string.format("Story %d-%d (%s)", State.storyChapter, State.storyStage, tostring(StoryDiffNames[diff] or diff))
+            return true
+        end
+    end
+    if Story.Continue then
+        local okC, cDiff, cStage = safeGameCall(Story.Continue, d)
+        if okC and tonumber(cStage) and tonumber(cDiff) and (cStage ~= stageN or cDiff ~= diff) then
+            local res2 = invokeRemote("Story", "start", cStage, cDiff)
+            if type(res2) == "table" and res2.ok then
+                State.storyChapter = math.floor((cStage - 1) / perCh) + 1
+                State.storyStage = ((cStage - 1) % perCh) + 1
+                State.storyDiff = cDiff
+                BattleState.storyEnded = false
+                BattleState.mode = "story"
+                LastSkipReason = string.format("Story %d-%d (%s)", State.storyChapter, State.storyStage, tostring(StoryDiffNames[cDiff] or cDiff))
+                return true
+            end
+        end
+    end
+    if msg ~= "" then
+        LastSkipReason = "Story: " .. msg
+    end
+    return false
+end
+
 spawnLoop(1.2, function() return (not State.autoAfkScheduler) and (State.autoStory or State.autoReturnWaves) end, function()
     if State.autoStory then
-        local stageN = (State.storyChapter - 1) * (Story.PerChapter or 5) + State.storyStage
+        syncBattleModeFromGame()
         if BattleState.mode ~= "story" or BattleState.storyEnded then
-            if BattleState.storyEnded and State.storyMode == "Next Stage" then
-                local nextS = stageN + 1
-                if nextS <= (Story.Count or 65) then
-                    stageN = nextS
-                    State.storyChapter = math.floor((nextS - 1) / (Story.PerChapter or 5)) + 1
-                    State.storyStage = ((nextS - 1) % (Story.PerChapter or 5)) + 1
-                end
-            end
-            invokeRemote("Story", "start", stageN, State.storyDiff)
-            task.wait(1.0)
+            local advance = BattleState.storyEnded and BattleState.storyWin and (State.storyMode == "Next Stage")
+            Sched.enterStoryStep(getData(), advance, false)
+            task.wait(0.8)
         end
     elseif State.autoReturnWaves then
         if BattleState.storyEnded then
@@ -5901,61 +6028,73 @@ spawnLoop(2.0, function() return State.antiStall end, function()
     end
 end)
 
--- AFK Master Scheduler (Multi-Mode Priority Orchestrator)
+-- AFK Master Scheduler (Balanced Progress Rotation + Opportunistic Events + Sticky Fallback)
+do
 local lastGuildSchedCheckAt = 0
+local rotationSlots = { "guild", "arena", "elem", "rush", "krampus", "raid", "dungeon", "story", "waves" }
 
-local function hasReadySchedulerEvent(prof)
-    local doWorld = (prof == "All Daily & World Events" or prof == "World & Secret Boss Only") or State.autoWorldBoss
-    local doGuild = (prof == "All Daily & World Events" or prof == "Guild & Elemental Rush Only") or State.autoGuildAll
-    local doRush = (prof == "All Daily & World Events") or State.autoBossRush
-    local doElem = (prof == "All Daily & World Events" or prof == "Guild & Elemental Rush Only") or State.autoElemAllDaily or State.autoElemRush
-    local d = getData()
+local function getSchedulerFlags(prof)
+    prof = prof or State.schedEventProfile or "Balanced Progress (All Modes)"
+    local balanced = (prof == "Balanced Progress (All Modes)")
+    local allDaily = (prof == "All Daily & World Events")
+    local worldSecret = (prof == "World & Secret Boss Only")
+    local guildElem = (prof == "Guild & Elemental Rush Only")
+    return {
+        balanced = balanced,
+        doWorld = balanced or allDaily or worldSecret or State.autoWorldBoss,
+        doSecret = balanced or allDaily or worldSecret or State.autoSecretBoss,
+        doGuild = balanced or allDaily or guildElem or State.autoGuildAll,
+        doRush = (balanced or allDaily or State.autoBossRush) and (prof ~= "Primary Farm Only") and (not worldSecret) and (not guildElem),
+        doElem = balanced or allDaily or guildElem or State.autoElemAllDaily or State.autoElemRush,
+        primary = State.schedPrimaryMode or "Endless Waves",
+    }
+end
 
-    if (State.autoSoloKrampus or State.autoJoinKrampus) and checkRaidPower(d, "krampus", State.krampusDiff) then
-        return true
+local function isStoryPrimary(primary)
+    return primary == "Selected Story" or primary == "Auto Story (Continue Highest)"
+end
+
+local function canRunBossRushNow(d, cfg)
+    if not cfg.doRush then return false end
+    if (not State.autoBossRush) and os.clock() < (Sched.rushRetryAt or 0) then
+        return false
     end
-    if State.autoSoloRaid and checkRaidPower(d, State.raidBoss, State.raidDiff) then
-        return true
+    if State.autoBossRush and cfg.balanced and os.clock() < (Sched.rushRetryAt or 0) then
+        return false
     end
-    if State.autoJoinRaid and checkRaidPower(d, State.raidBoss, State.raidDiff) then
-        return true
+    local okRest, left = safeGameCall(BossRush.RestLeft, d.rushClearAt, getNow())
+    if not (okRest and (tonumber(left) or 0) <= 0) then
+        return false
     end
-    if State.autoDungeonSolo and not isModeOnCooldown("dungeon") then
-        return true
-    end
-    if State.autoArena and not isModeOnCooldown("arena") and (not ArenaSeason or not ArenaSeason.IsOn() or not ArenaSeason.LevelOk or ArenaSeason.LevelOk(d)) then
-        return true
-    end
-    if doWorld then
-        local wb = fetchWorldBossView(6.0)
-        if checkWorldBossReady(d, wb) then
-            return true
+    return checkBossRushPower(d, 1)
+end
+
+local function isSlotEnabledAndReady(slotName, d, cfg)
+    if slotName == "guild" then
+        if not cfg.doGuild or type(d.guild) ~= "string" or d.guild == "" or isModeOnCooldown("gboss") then
+            return false
         end
-    end
-    if doGuild and type(d.guild) == "string" and d.guild ~= "" and not isModeOnCooldown("gboss") and (os.clock() - lastGuildSchedCheckAt) >= 18 then
-        lastGuildSchedCheckAt = os.clock()
-        local gv = invokeRemote("Guild", "view")
-        if type(gv) == "table" then
-            lastGuildCache = gv
-            local boss = type(gv.guild) == "table" and gv.guild.boss or nil
-            if type(boss) == "table" and (tonumber(boss.tries) or 0) > 0 and not boss.dead then
-                return true
+        if type(lastGuildCache) == "table" and type(lastGuildCache.guild) == "table" and type(lastGuildCache.guild.boss) == "table" then
+            if (tonumber(lastGuildCache.guild.boss.tries) or 0) <= 0 or lastGuildCache.guild.boss.dead then
+                if (os.clock() - lastGuildSchedCheckAt) < 45 then
+                    return false
+                end
             end
         end
-    end
-    if doRush then
-        local okRest, left = safeGameCall(BossRush.RestLeft, d.rushClearAt, getNow())
-        if okRest and (tonumber(left) or 0) <= 0 and checkBossRushPower(d, 1) then
-            return true
+        return (os.clock() - lastGuildSchedCheckAt) >= 18
+    elseif slotName == "arena" then
+        if not State.autoArena or isModeOnCooldown("arena") then return false end
+        if ArenaSeason and ArenaSeason.IsOn and ArenaSeason.IsOn() then
+            if ArenaSeason.LevelOk and not ArenaSeason.LevelOk(d) then return false end
+            if type(d.ar) == "table" and ArenaSeason.Tickets then
+                local okTk, tks = safeGameCall(ArenaSeason.Tickets, d.ar, getNow())
+                if okTk and (tonumber(tks) or 0) <= 0 then return false end
+            end
         end
-    end
-    if doElem then
+        return true
+    elseif slotName == "elem" then
+        if not cfg.doElem then return false end
         local nowClock = os.clock()
-        if State.autoElemRush and (elemBossCooldownUntil[State.elemBoss] or 0) <= nowClock then
-            if checkElemRushPower(d, State.elemBoss) then
-                return true
-            end
-        end
         for _, bossKey in ipairs(ElemRush.List or {}) do
             if (elemBossCooldownUntil[bossKey] or 0) <= nowClock then
                 local okW, left = safeGameCall(ElemRush.WinsLeft, d, bossKey, getNow() / 86400)
@@ -5968,22 +6107,115 @@ local function hasReadySchedulerEvent(prof)
                 end
             end
         end
+        if State.autoElemRush and (elemBossCooldownUntil[State.elemBoss] or 0) <= nowClock and checkElemRushPower(d, State.elemBoss) then
+            return true
+        end
+        return false
+    elseif slotName == "rush" then
+        return canRunBossRushNow(d, cfg)
+    elseif slotName == "krampus" then
+        if not (State.autoSoloKrampus or State.autoJoinKrampus or cfg.primary == "Krampus Winter Raid") then
+            return false
+        end
+        if Pixelmas and Pixelmas.Active and not Pixelmas.Active(getNow()) then return false end
+        if Raid.KrampusEnabled and Raid.KrampusEnabled.Get and Raid.KrampusEnabled:Get() == false then return false end
+        return checkRaidPower(d, "krampus", State.krampusDiff)
+    elseif slotName == "raid" then
+        if not (State.autoSoloRaid or State.autoJoinRaid or cfg.primary == "Solo Raid") then return false end
+        return checkRaidPower(d, State.raidBoss, State.raidDiff)
+    elseif slotName == "dungeon" then
+        if not (State.autoDungeonSolo or cfg.primary == "Solo Dungeon") then return false end
+        return not isModeOnCooldown("dungeon")
+    elseif slotName == "story" then
+        return State.autoStory or isStoryPrimary(cfg.primary)
+    elseif slotName == "waves" then
+        return cfg.primary == "Endless Waves"
+    end
+    return false
+end
+
+local function hasOtherRotationWork(d, cfg, excludeSlot)
+    for _, sName in ipairs(rotationSlots) do
+        if sName ~= excludeSlot and sName ~= "waves" then
+            if isSlotEnabledAndReady(sName, d, cfg) then
+                return true
+            end
+        end
+    end
+    if cfg.doWorld and checkWorldBossReady(d, fetchWorldBossView(6.0)) then
+        return true
+    end
+    return false
+end
+
+local function executeSlot(slotName, d, cfg)
+    if slotName == "guild" then
+        lastGuildSchedCheckAt = os.clock()
+        return runGuildStep(d, true)
+    elseif slotName == "arena" then
+        return runArenaStep(d)
+    elseif slotName == "elem" then
+        if State.autoElemAllDaily or cfg.doElem then
+            for _, bossKey in ipairs(ElemRush.List or {}) do
+                if runElemRushBossStep(d, bossKey, true) then
+                    return true
+                end
+            end
+        end
+        if State.autoElemRush then
+            return runElemRushBossStep(d, State.elemBoss, false)
+        end
+        return false
+    elseif slotName == "rush" then
+        return runBossRushStep(d)
+    elseif slotName == "krampus" then
+        if State.autoJoinKrampus and not State.autoSoloKrampus and cfg.primary ~= "Krampus Winter Raid" then
+            return runJoinRaidStep(d, "krampus", State.krampusDiff)
+        end
+        return runSoloRaidStep(d, "krampus", State.krampusDiff)
+    elseif slotName == "raid" then
+        if State.autoJoinRaid and not State.autoSoloRaid and cfg.primary ~= "Solo Raid" then
+            return runJoinRaidStep(d)
+        end
+        return runSoloRaidStep(d)
+    elseif slotName == "dungeon" then
+        return runDungeonSoloStep(d)
+    elseif slotName == "story" then
+        local forceH = (cfg.primary == "Auto Story (Continue Highest)")
+        local adv = BattleState.storyWin and (State.storyMode == "Next Stage")
+        return Sched.enterStoryStep(d, adv, forceH)
+    elseif slotName == "waves" then
+        prepareWavesEntry()
+        Sched.wavesUntil = os.clock() + 18
+        LastSkipReason = "Endless Waves turn"
+        return true
+    end
+    return false
+end
+
+local function runPrimaryFallbackStep(d, cfg)
+    local p = cfg.primary
+    if isStoryPrimary(p) or State.autoStory then
+        local forceH = (p == "Auto Story (Continue Highest)")
+        local adv = BattleState.storyWin and (State.storyMode == "Next Stage")
+        return Sched.enterStoryStep(d, adv, forceH)
+    elseif p == "Krampus Winter Raid" then
+        return runSoloRaidStep(d, "krampus", State.krampusDiff)
+    elseif p == "Solo Raid" then
+        return runSoloRaidStep(d)
+    elseif p == "Solo Dungeon" then
+        return runDungeonSoloStep(d)
     end
     return false
 end
 
 spawnLoop(1.5, function() return State.autoAfkScheduler end, function()
     syncBattleModeFromGame()
-    local prof = State.schedEventProfile or "All Daily & World Events"
-    local doWorld = (prof == "All Daily & World Events" or prof == "World & Secret Boss Only") or State.autoWorldBoss
-    local doSecret = (prof == "All Daily & World Events" or prof == "World & Secret Boss Only") or State.autoSecretBoss
-    local doGuild = (prof == "All Daily & World Events" or prof == "Guild & Elemental Rush Only") or State.autoGuildAll
-    local doRush = (prof == "All Daily & World Events") or State.autoBossRush
-    local doElem = (prof == "All Daily & World Events" or prof == "Guild & Elemental Rush Only")
+    local d = getData()
+    local cfg = getSchedulerFlags(State.schedEventProfile)
 
     -- 0. Handle Revive Offer or Ended Modals first
     if BattleState.reviveOffer then
-        local d = getData()
         if State.autoReviveToken and (d.reviveTokens or 0) > 0 then
             local res = invokeRemote("Revive", "token")
             if type(res) == "table" and res.ok then
@@ -6000,34 +6232,7 @@ spawnLoop(1.5, function() return State.autoAfkScheduler end, function()
         end
     end
 
-    if BattleState.storyEnded then
-        if (State.schedPrimaryMode or "Endless Waves") == "Selected Story" and not hasReadySchedulerEvent(prof) then
-            local stageN = (State.storyChapter - 1) * (Story.PerChapter or 5) + State.storyStage
-            if State.storyMode == "Next Stage" then
-                local nextS = stageN + 1
-                if nextS <= (Story.Count or 65) then
-                    stageN = nextS
-                    State.storyChapter = math.floor((nextS - 1) / (Story.PerChapter or 5)) + 1
-                    State.storyStage = ((nextS - 1) % (Story.PerChapter or 5)) + 1
-                end
-            end
-            BattleState.storyEnded = false
-            invokeRemote("Story", "start", stageN, State.storyDiff)
-            task.wait(0.8)
-            return
-        end
-        invokeRemote("Story", "leave")
-        BattleState.storyEnded = false
-        task.wait(0.45)
-        return
-    elseif BattleState.raidEnded then
-        invokeRemote("Raid", "leave")
-        BattleState.raidEnded = false
-        BattleState.raidLobby = false
-        task.wait(0.45)
-        return
-    elseif BattleState.rushChoice then
-        local d = getData()
+    if BattleState.rushChoice then
         local nextIdx = BattleState.rushBossIndex + 1
         local canNext, whyNext = checkBossRushPower(d, nextIdx)
         if BattleState.rushBossIndex >= State.bossRushStopAt or not canNext then
@@ -6038,35 +6243,76 @@ spawnLoop(1.5, function() return State.autoAfkScheduler end, function()
         end
         BattleState.rushChoice = false
         return
+    end
+
+    if BattleState.storyEnded then
+        local storyWanted = isStoryPrimary(cfg.primary) or State.autoStory
+        local worldReady = cfg.doWorld and checkWorldBossReady(d, fetchWorldBossView(6.0))
+        local wantYield = worldReady
+        if not wantYield then
+            if cfg.balanced then
+                wantYield = (Sched.storyRuns >= 2) and hasOtherRotationWork(d, cfg, "story")
+            else
+                wantYield = (not storyWanted) or hasOtherRotationWork(d, cfg, "story")
+            end
+        end
+        if storyWanted and not wantYield then
+            Sched.storyRuns += 1
+            if Sched.enterStoryStep(d, BattleState.storyWin, cfg.primary == "Auto Story (Continue Highest)") then
+                task.wait(0.6)
+                return
+            end
+        end
+        Sched.storyRuns = 0
+        invokeRemote("Story", "leave")
+        BattleState.storyEnded = false
+        task.wait(0.35)
+        syncBattleModeFromGame()
+    elseif BattleState.raidEnded then
+        local yieldRaid = cfg.balanced and hasOtherRotationWork(d, cfg, (State.autoSoloKrampus or cfg.primary == "Krampus Winter Raid") and "krampus" or "raid")
+        if not yieldRaid and (State.autoSoloKrampus or cfg.primary == "Krampus Winter Raid" or State.autoSoloRaid or cfg.primary == "Solo Raid") then
+            local bKey = (State.autoSoloKrampus or cfg.primary == "Krampus Winter Raid") and "krampus" or State.raidBoss
+            local dIdx = (bKey == "krampus") and State.krampusDiff or State.raidDiff
+            if runSoloRaidStep(d, bKey, dIdx) then
+                return
+            end
+        end
+        invokeRemote("Raid", "leave")
+        BattleState.raidEnded = false
+        BattleState.raidLobby = false
+        BattleState.raidReplayId = nil
+        BattleState.raidAutoIn = nil
+        task.wait(0.35)
+        syncBattleModeFromGame()
     elseif BattleState.rushEnded then
         invokeRemote("Rush", "leave")
         BattleState.rushEnded = false
-        task.wait(0.45)
-        return
+        task.wait(0.35)
+        syncBattleModeFromGame()
     elseif BattleState.elemEnded then
         invokeRemote("Elem", "leave")
         BattleState.elemEnded = false
-        task.wait(0.45)
-        return
+        task.wait(0.35)
+        syncBattleModeFromGame()
     elseif BattleState.dungeonEnded then
         invokeRemote("Dungeon", "leave")
         BattleState.dungeonEnded = false
-        task.wait(0.45)
-        return
+        task.wait(0.35)
+        syncBattleModeFromGame()
     elseif BattleState.gbossEnded then
         invokeRemote("Guild", "bossquit")
         BattleState.gbossEnded = false
-        task.wait(0.45)
-        return
+        task.wait(0.35)
+        syncBattleModeFromGame()
     elseif BattleState.arenaEnded then
         invokeRemote((ArenaSeason and ArenaSeason.IsOn()) and "ArenaSeason" or "Arena", "leave")
         BattleState.arenaEnded = false
-        task.wait(0.45)
-        return
+        task.wait(0.35)
+        syncBattleModeFromGame()
     end
 
-    -- 1. Secret Boss Offer
-    if doSecret and BattleState.secretOffer then
+    -- 1. Secret Boss Offer (always handle popup immediately)
+    if cfg.doSecret and BattleState.secretOffer then
         local cmd = (State.secretBossMode == "Ignore") and "ignore" or "fight"
         invokeRemote("Secret", cmd)
         BattleState.secretOffer = false
@@ -6074,11 +6320,11 @@ spawnLoop(1.5, function() return State.autoAfkScheduler end, function()
     end
 
     -- Hold/continue pending Raid lobby
-    if BattleState.mode == "raid" and BattleState.raidLobby and (State.autoSoloKrampus or State.autoSoloRaid) then
-        if State.autoSoloKrampus then
-            runSoloRaidStep(getData(), "krampus", State.krampusDiff)
+    if BattleState.mode == "raid" and BattleState.raidLobby and (State.autoSoloKrampus or State.autoSoloRaid or cfg.primary == "Krampus Winter Raid" or cfg.primary == "Solo Raid") then
+        if State.autoSoloKrampus or cfg.primary == "Krampus Winter Raid" then
+            runSoloRaidStep(d, "krampus", State.krampusDiff)
         else
-            runSoloRaidStep(getData())
+            runSoloRaidStep(d)
         end
         return
     end
@@ -6088,44 +6334,67 @@ spawnLoop(1.5, function() return State.autoAfkScheduler end, function()
         return
     end
 
-    local d = getData()
-
-    -- 2. World Boss
-    if doWorld and runWorldBossStep(d) then
-        task.wait(0.8)
+    -- 2. World Boss (Timed live spawn interrupt)
+    if cfg.doWorld and runWorldBossStep(d) then
+        task.wait(0.6)
         return
     end
 
-    -- 3. Guild Boss Daily Tries
-    if doGuild and type(d.guild) == "string" and d.guild ~= "" and (os.clock() - lastGuildSchedCheckAt) >= 18 then
+    -- 3A. Balanced Progress Rotation (All Active Modes move fairly without getting stuck in 1 mode)
+    if cfg.balanced then
+        if BattleState.mode == "waves" and os.clock() < (Sched.wavesUntil or 0) and hasOtherRotationWork(d, cfg, "waves") then
+            return
+        end
+        if BattleState.mode == "story" and (isStoryPrimary(cfg.primary) or State.autoStory) then
+            -- Let current Story stage finish before rotating
+            return
+        end
+        local nSlots = #rotationSlots
+        for step = 0, nSlots - 1 do
+            local idx = ((Sched.cursor - 1 + step) % nSlots) + 1
+            local sName = rotationSlots[idx]
+            if isSlotEnabledAndReady(sName, d, cfg) then
+                if executeSlot(sName, d, cfg) then
+                    Sched.cursor = (idx % nSlots) + 1
+                    task.wait(0.6)
+                    return
+                end
+            end
+        end
+        Sched.wavesUntil = 0
+        runPrimaryFallbackStep(d, cfg)
+        return
+    end
+
+    -- 3B. Priority Sweep Profiles (All Daily / World&Secret / Guild&Elem / Primary Only)
+    if BattleState.mode == "story" and isStoryPrimary(cfg.primary) then
+        -- Wait for Story stage completion unless World Boss already interrupted above
+        return
+    end
+
+    if cfg.doGuild and type(d.guild) == "string" and d.guild ~= "" and (os.clock() - lastGuildSchedCheckAt) >= 18 then
         lastGuildSchedCheckAt = os.clock()
         if runGuildStep(d, true) then
-            task.wait(0.8)
+            task.wait(0.6)
             return
         end
     end
-
-    -- 4. Boss Rush
-    if doRush and runBossRushStep(d) then
-        task.wait(0.8)
+    if canRunBossRushNow(d, cfg) and runBossRushStep(d) then
+        task.wait(0.6)
         return
     end
-
-    -- 5. Elemental Rush (Explicit Daily All / Selected Boss / Scheduler)
-    if State.autoElemAllDaily or doElem then
+    if cfg.doElem then
         for _, bossKey in ipairs(ElemRush.List or {}) do
             if runElemRushBossStep(d, bossKey, true) then
-                task.wait(0.8)
+                task.wait(0.6)
                 return
             end
         end
+        if State.autoElemRush and runElemRushBossStep(d, State.elemBoss, false) then
+            task.wait(0.6)
+            return
+        end
     end
-    if State.autoElemRush and runElemRushBossStep(d, State.elemBoss, false) then
-        task.wait(0.8)
-        return
-    end
-
-    -- 6. Explicit Raids, Event Krampus & Bosses Toggles
     if State.autoSoloKrampus and runSoloRaidStep(d, "krampus", State.krampusDiff) then
         task.wait(0.6)
         return
@@ -6143,32 +6412,17 @@ spawnLoop(1.5, function() return State.autoAfkScheduler end, function()
         return
     end
     if State.autoDungeonSolo and runDungeonSoloStep(d) then
-        task.wait(0.8)
+        task.wait(0.6)
         return
     end
     if State.autoArena and runArenaStep(d) then
-        task.wait(0.8)
+        task.wait(0.6)
         return
     end
 
-    -- 7. Primary Farm Fallback
-    local primary = State.schedPrimaryMode or "Endless Waves"
-    if primary == "Selected Story" then
-        if BattleState.mode ~= "story" then
-            local stageN = (State.storyChapter - 1) * (Story.PerChapter or 5) + State.storyStage
-            invokeRemote("Story", "start", stageN, State.storyDiff)
-            task.wait(0.8)
-        end
-    elseif primary == "Solo Raid" then
-        if runSoloRaidStep(d) then
-            task.wait(0.6)
-        end
-    elseif primary == "Solo Dungeon" then
-        if runDungeonSoloStep(d) then
-            task.wait(0.8)
-        end
-    end
+    runPrimaryFallbackStep(d, cfg)
 end)
+end
 
 -- Global Cleanup Hook
 getgenv().XLunaHUB_Cleanup = function()
