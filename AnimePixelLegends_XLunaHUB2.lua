@@ -55,6 +55,8 @@ local SkillTree = require(ReplicatedStorage.Shared.SkillTree)
 local TokenShop = require(ReplicatedStorage.Shared.TokenShop)
 local Elements = require(ReplicatedStorage.Shared.Elements)
 local ServerClock = require(ReplicatedStorage.Shared.ServerClock)
+local okPixelmas, Pixelmas = pcall(function() return require(ReplicatedStorage.Shared.Pixelmas) end)
+if not okPixelmas or type(Pixelmas) ~= "table" then Pixelmas = nil end
 local okArenaSeason, ArenaSeason = pcall(function() return require(ReplicatedStorage.Shared.ArenaSeason) end)
 if not okArenaSeason or type(ArenaSeason) ~= "table" then ArenaSeason = nil end
 local okArenaLegacy, ArenaLegacy = pcall(function() return require(ReplicatedStorage.Shared.Arena) end)
@@ -81,15 +83,17 @@ end
 local PlayerData = requireClientModule("PlayerData")
 local Field = requireClientModule("Field")
 local BannerUI = requireClientModule("BannerUI", "BannerScenes")
-local StoryUI = requireClientModule("StoryUI")
-local BossRushUI = requireClientModule("BossRushUI")
-local RaidUI = requireClientModule("RaidUI")
-local ElemRushUI = requireClientModule("ElemRushUI")
-local DungeonUI = requireClientModule("DungeonUI")
-local GuildUI = requireClientModule("GuildUI")
-local ArenaSeasonUI = requireClientModule("ArenaSeasonUI")
-local ArenaUI = requireClientModule("ArenaUI")
-local SecretUI = requireClientModule("SecretUI")
+local ScreenUi = {
+    StoryUI = requireClientModule("StoryUI"),
+    BossRushUI = requireClientModule("BossRushUI"),
+    RaidUI = requireClientModule("RaidUI"),
+    ElemRushUI = requireClientModule("ElemRushUI"),
+    DungeonUI = requireClientModule("DungeonUI"),
+    GuildUI = requireClientModule("GuildUI"),
+    ArenaSeasonUI = requireClientModule("ArenaSeasonUI"),
+    ArenaUI = requireClientModule("ArenaUI"),
+    SecretUI = requireClientModule("SecretUI"),
+}
 
 restoreIdentity()
 
@@ -154,6 +158,18 @@ local function invokeRemote(remoteName, ...)
     return nil
 end
 
+local function invokeMultiRemote(remoteName, ...)
+    local args = table.pack(...)
+    local okCall, r1, r2, r3 = pcall(function()
+        return Net.Func(remoteName):InvokeServer(table.unpack(args, 1, args.n))
+    end)
+    restoreIdentity()
+    if not okCall then
+        return false, nil, tostring(r1), nil
+    end
+    return true, r1, r2, r3
+end
+
 local function fireRemote(remoteName, ...)
     local args = table.pack(...)
     pcall(function()
@@ -181,6 +197,8 @@ local BattleState = {
     storyEnded = false,
     raidEnded = false,
     raidLobby = false,
+    raidReplayId = nil,
+    raidAutoIn = nil,
     rushChoice = false,
     rushBossIndex = 0,
     rushEnded = false,
@@ -214,21 +232,21 @@ local function safeUiBool(mod, fnName)
 end
 
 local function syncBattleModeFromGame()
-    if safeUiBool(DungeonUI, "InFight") then
+    if safeUiBool(ScreenUi.DungeonUI, "InFight") then
         BattleState.mode = "dungeon"
-    elseif safeUiBool(ElemRushUI, "InFight") then
+    elseif safeUiBool(ScreenUi.ElemRushUI, "InFight") then
         BattleState.mode = "elem"
-    elseif safeUiBool(RaidUI, "InRaid") then
+    elseif safeUiBool(ScreenUi.RaidUI, "InRaid") then
         BattleState.mode = "raid"
-    elseif safeUiBool(BossRushUI, "InRush") then
+    elseif safeUiBool(ScreenUi.BossRushUI, "InRush") then
         BattleState.mode = "rush"
-    elseif safeUiBool(GuildUI, "InFight") then
+    elseif safeUiBool(ScreenUi.GuildUI, "InFight") then
         if BattleState.mode ~= "worldboss" and BattleState.mode ~= "gboss" then
             BattleState.mode = "gboss"
         end
-    elseif safeUiBool(ArenaSeasonUI, "InArena") or safeUiBool(ArenaUI, "InArena") then
+    elseif safeUiBool(ScreenUi.ArenaSeasonUI, "InArena") or safeUiBool(ScreenUi.ArenaUI, "InArena") then
         BattleState.mode = "arena"
-    elseif safeUiBool(StoryUI, "InStory") then
+    elseif safeUiBool(ScreenUi.StoryUI, "InStory") then
         BattleState.mode = "story"
     elseif BattleState.raw == nil then
         BattleState.mode = "waves"
@@ -267,6 +285,8 @@ trackConnection(Net.Event("Battle").OnClientEvent:Connect(function(kind, payload
         BattleState.inFight = payload.state == "fight"
         BattleState.storyEnded = false
         BattleState.raidEnded = false
+        BattleState.raidReplayId = nil
+        BattleState.raidAutoIn = nil
         BattleState.rushEnded = false
         BattleState.elemEnded = false
         BattleState.dungeonEnded = false
@@ -301,9 +321,10 @@ trackConnection(Net.Event("Battle").OnClientEvent:Connect(function(kind, payload
             if newMode == "waves" and prevMode ~= "waves" and prevMode ~= "story" then
                 local runDur = os.clock() - (ActiveRun.startedAt or os.clock())
                 local cdSec = tonumber(State and State.defeatCooldownSec) or 180
-                if cdSec > 0 and (ActiveRun.wiped or runDur < 12) then
+                local skipRaidCd = (prevMode == "raid") and (State ~= nil and (State.autoSoloKrampus or State.autoJoinKrampus or State.autoSoloRaid or State.autoJoinRaid))
+                if cdSec > 0 and ActiveRun.wiped and not skipRaidCd then
                     ModeCooldownUntil[prevMode] = os.clock() + cdSec
-                    LastSkipReason = string.format("%s wipe/short (%ds) -> cooldown %ds", string.upper(prevMode), math.floor(runDur), cdSec)
+                    LastSkipReason = string.format("%s defeated (%ds) -> cooldown %ds", string.upper(prevMode), math.floor(runDur), cdSec)
                 end
             end
             ActiveRun.mode = newMode
@@ -321,6 +342,9 @@ trackConnection(Net.Event("Battle").OnClientEvent:Connect(function(kind, payload
     elseif kind == "raidend" then
         BattleState.raidEnded = true
         BattleState.raidLobby = false
+        BattleState.raidReplayId = (type(payload) == "table" and payload.replayId) or nil
+        BattleState.raidAutoIn = (type(payload) == "table" and tonumber(payload.autoIn)) or nil
+        ActiveRun.wiped = false
         BattleState.inFight = false
         BattleState.lastEndAt = os.clock()
         SessionStats.battlesCleared += 1
@@ -639,6 +663,20 @@ local State = {
     autoPrepareElemTeam = false,
     autoElemAllDaily = false,
 
+    -- Event: Pixelmas
+    krampusDiff = 1,
+    autoSoloKrampus = false,
+    autoJoinKrampus = false,
+    autoClaimPixelmasQuests = false,
+    pixelmasCrystalPullMode = "Auto Max (10x > 3x > 1x)",
+    pixelmasMinShardReserve = 0,
+    autoOpenFrostCrystals = false,
+    autoHatchWinterEggs = false,
+    autoOpenChristmasCapsules = false,
+    pixelmasShopMode = "All Shop (Skins > Mythic > Daily)",
+    pixelmasShopTarget = "yule",
+    autoBuyPixelmasShop = false,
+
     -- Bond & Skill Tree
     autoBondFocus = false,
     autoSkillTree = false,
@@ -808,6 +846,23 @@ for _, m in ipairs(Ramen.Meals or {}) do
     FoodChoiceById[m.id] = lbl
 end
 
+local PixelmasShopChoices = {}
+local PixelmasShopByChoice = {}
+if Pixelmas and type(Pixelmas.Shop) == "table" then
+    for _, item in ipairs(Pixelmas.Shop) do
+        local price = (type(item.Price) == "table" and item.Price.Get) and item.Price:Get() or tonumber(item.Price) or 0
+        local tag = item.Daily and "Daily" or "Event"
+        local lbl = string.format("%s (%d Shards - %s)", tostring(item.Name or item.Id), price, tag)
+        table.insert(PixelmasShopChoices, lbl)
+        PixelmasShopByChoice[lbl] = item.Id
+    end
+end
+if #PixelmasShopChoices == 0 then
+    table.insert(PixelmasShopChoices, "Yule King (8000 Shards - Event)")
+    PixelmasShopByChoice["Yule King (8000 Shards - Event)"] = "yule"
+end
+State.pixelmasShopTarget = PixelmasShopByChoice[PixelmasShopChoices[1]] or "yule"
+
 -- Forward declarations for UI button helpers
 local buildElemRushTeamOnce
 local applyServerAutoKeepOnce
@@ -818,9 +873,18 @@ local getHeroGearRole
 local equipBestGearOnce
 local formatCrestStatusDesc
 local formatBossesStatusDesc
+local formatPixelmasStatusDesc
+local equipBestTeamOnce
+local refreshCrestHeroDropdown
+local claimPixelmasQuestsOnce
+local openFrostCrystalsOnce
+local hatchWinterEggsOnce
+local openChristmasCapsulesOnce
+local buyPixelmasShopOnce
 local refreshTelemetryNow
 local StatusPara
 local BossesStatusPara
+local PixelmasStatusPara
 local FoodInfoPara
 local CrestStatusPara
 
@@ -832,6 +896,7 @@ local LangMap_EN_ID = {
     ["Team & Gacha"] = "Tim & Gacha",
     ["Inventory & Forge"] = "Tas & Forge",
     ["Rewards & Misc"] = "Hadiah & Lainnya",
+    ["Event"] = "Event",
     ["Config"] = "Konfigurasi",
 
     -- Tab 1: Combat
@@ -1034,6 +1099,39 @@ local LangMap_EN_ID = {
     ["Reset AFK Session Stats"] = "Reset Statistik Sesi AFK",
     ["Resets Gems/hr, Waves/hr, battle count, and session timer"] = "Ulang hitungan Gems/jam, Wave/jam, jumlah clear, dan timer sesi",
 
+    -- Tab: Event (Pixelmas)
+    ["Pixelmas Event Telemetry"] = "Telemetry Event Pixelmas",
+    ["Krampus Winter Raid"] = "Raid Musim Dingin Krampus",
+    ["Krampus Raid Difficulty"] = "Tingkat Kesulitan Krampus",
+    ["Auto Solo Krampus Raid"] = "Auto Solo Raid Krampus",
+    ["Runs private solo Krampus raids for Frost Shards, Gems, Ore, and Glacier Leash"] = "Jalankan solo Raid Krampus otomatis untuk panen Frost Shards, Gems, Ore & Glacier Leash",
+    ["Auto Join Public Krampus Raid"] = "Auto Join Raid Publik Krampus",
+    ["Joins open public Krampus Raid lobbies matching selected difficulty"] = "Cari dan gabung room publik Raid Krampus sesuai tingkat kesulitan",
+    ["Pixelmas Daily Quests"] = "Misi Harian Pixelmas",
+    ["Claim Ready Pixelmas Quests Now"] = "Klaim Misi Pixelmas Siap Sekarang",
+    ["Claims all completed Pixelmas daily quests and the 5/5 Bonus Shards reward"] = "Klaim semua misi harian Pixelmas yang selesai beserta bonus 5/5 Frost Shards",
+    ["Auto Claim Pixelmas Quests & Bonus"] = "Auto Klaim Misi Pixelmas & Bonus",
+    ["Automatically claims completed Pixelmas daily quests and the 5/5 Bonus reward"] = "Otomatis klaim misi harian Pixelmas dan hadiah bonus 5/5 begitu selesai",
+    ["Frost Crystals, Winter Eggs & Charm Capsules"] = "Frost Crystal, Winter Egg & Kapsul Natal",
+    ["Frost Crystal Pull Count"] = "Jumlah Buka Frost Crystal",
+    ["Min Frost Shards Reserve"] = "Batas Simpan Frost Shards",
+    ["Keeps this many Frost Shards untouched when opening Frost Crystals (for saving Shop Skins)"] = "Sisakan minimal sejumlah Frost Shards ini saat buka Crystal (untuk tabung Skin di Shop)",
+    ["Open Frost Crystals Now"] = "Buka Frost Crystal Sekarang",
+    ["Spends Frost Shards above reserve to open Frost Crystals immediately"] = "Gunakan Frost Shards di atas batas simpan untuk langsung buka Frost Crystal",
+    ["Auto Open Frost Crystals"] = "Auto Buka Frost Crystal",
+    ["Continuously opens Frost Crystals while Frost Shards stay above reserve"] = "Terus buka Frost Crystal otomatis selama Frost Shards masih di atas batas simpan",
+    ["Auto Hatch Winter Eggs"] = "Auto Tetaskan Winter Egg",
+    ["Automatically hatches Winter Eggs from Frost Crystals while Pet Bag has room"] = "Otomatis tetaskan Winter Egg dari tas selama slot Pet masih mencukupi",
+    ["Auto Open Christmas Charm Capsules"] = "Auto Buka Christmas Charm Capsule",
+    ["Automatically opens Christmas Charm Capsules in your bag"] = "Otomatis buka stok Christmas Charm Capsule di tas kamu",
+    ["Pixelmas Frost Shard Shop"] = "Toko Event Frost Shard Pixelmas",
+    ["Pixelmas Shop Priority"] = "Prioritas Beli Toko Pixelmas",
+    ["Pixelmas Shop Target Item"] = "Target Item Toko Pixelmas",
+    ["Buy Available Pixelmas Shop Now"] = "Beli Item Toko Pixelmas Sekarang",
+    ["Purchases affordable Pixelmas Shop items up to stock limit according to priority"] = "Langsung beli item Toko Pixelmas yang stoknya ada & Shards mencukupi sesuai prioritas",
+    ["Auto Buy Pixelmas Shop"] = "Auto Beli Toko Pixelmas",
+    ["Automatically buys Pixelmas Shop items as Frost Shards become available"] = "Otomatis belanja di Toko Pixelmas sesuai prioritas saat Frost Shards mencukupi",
+
     -- Tab 6: Config
     ["Language Settings"] = "Pengaturan Bahasa",
     ["Language / Bahasa"] = "Bahasa Tampilan / Language",
@@ -1051,6 +1149,8 @@ local LangMap_EN_ID = {
     ["Controls & Session"] = "Kontrol & Sesi",
     ["UI Controls — By XLunaHUB"] = "Kontrol UI — By XLunaHUB",
     ["Press LeftCTRL to Show/Hide the window, or use the floating XLunaHUB button."] = "Tekan LeftCTRL untuk buka/tutup jendela, atau pakai tombol melayang XLunaHUB.",
+    ["ALL FEATURE OFF"] = "MATIKAN SEMUA FITUR (ALL OFF)",
+    ["Turns OFF every active toggle and automation across all tabs immediately"] = "Langsung ubah seluruh toggle & fitur otomatis yang aktif di semua tab menjadi OFF seketika",
     ["Unload XLunaHUB"] = "Tutup & Matikan XLunaHUB",
     ["Stops all automation loops and closes the interface"] = "Hentikan semua script otomatis dan tutup antarmuka",
 }
@@ -1061,6 +1161,8 @@ for en, id in pairs(LangMap_EN_ID) do
 end
 
 local TrackedUi = {}
+local TrackedToggles = {}
+local disableAllFeatures
 
 local function regUi(obj, enTitle, enDesc)
     if obj and (type(enTitle) == "string" or type(enDesc) == "string") then
@@ -1101,6 +1203,9 @@ local function wrapUiContainer(realObj)
                     local enD = type(cfg) == "table" and cfg.Desc or nil
                     local el = fn(realObj, cfg)
                     regUi(el, enT, enD)
+                    if key == "Toggle" and el then
+                        table.insert(TrackedToggles, el)
+                    end
                     if key == "Section" and type(el) == "table" then
                         return wrapUiContainer(el)
                     end
@@ -1137,7 +1242,7 @@ local function applyLanguage(langChoice)
                     obj:SetTitle(translateUiStr(rec.enTitle, targetLang))
                 end)
             end
-            local isDynamic = (obj == StatusPara or obj == BossesStatusPara or obj == FoodInfoPara or obj == CrestStatusPara)
+            local isDynamic = (obj == StatusPara or obj == BossesStatusPara or obj == PixelmasStatusPara or obj == FoodInfoPara or obj == CrestStatusPara)
             if rec.enDesc and not isDynamic and obj.SetDesc then
                 pcall(function()
                     obj:SetDesc(translateUiStr(rec.enDesc, targetLang))
@@ -1150,15 +1255,16 @@ local function applyLanguage(langChoice)
     local hui = gethui and gethui()
     for _, container in ipairs({ hui, CoreGui }) do
         if container then
-            local wind = container:FindFirstChild("WindUI")
-            if wind then
-                for _, dsc in ipairs(wind:GetDescendants()) do
-                    if dsc:IsA("TextLabel") then
-                        local txt = dsc.Text
-                        if isId and LangMap_EN_ID[txt] then
-                            dsc.Text = LangMap_EN_ID[txt]
-                        elseif not isId and LangMap_ID_EN[txt] then
-                            dsc.Text = LangMap_ID_EN[txt]
+            for _, wind in ipairs(container:GetChildren()) do
+                if wind.Name == "WindUI" then
+                    for _, dsc in ipairs(wind:GetDescendants()) do
+                        if dsc:IsA("TextLabel") then
+                            local txt = dsc.Text
+                            if isId and LangMap_EN_ID[txt] then
+                                dsc.Text = LangMap_EN_ID[txt]
+                            elseif not isId and LangMap_ID_EN[txt] then
+                                dsc.Text = LangMap_ID_EN[txt]
+                            end
                         end
                     end
                 end
@@ -1169,6 +1275,9 @@ local function applyLanguage(langChoice)
     if refreshTelemetryNow then pcall(refreshTelemetryNow) end
     if formatBossesStatusDesc and BossesStatusPara then
         pcall(function() BossesStatusPara:SetDesc(formatBossesStatusDesc()) end)
+    end
+    if formatPixelmasStatusDesc and PixelmasStatusPara then
+        pcall(function() PixelmasStatusPara:SetDesc(formatPixelmasStatusDesc()) end)
     end
     if formatFoodInfoDesc and FoodInfoPara then
         pcall(function() FoodInfoPara:SetDesc(formatFoodInfoDesc()) end)
@@ -1219,11 +1328,13 @@ local TabBosses  = makeTab({ Title = "Raids & Bosses", Icon = "skull" })
 local TabTeam    = makeTab({ Title = "Team & Gacha", Icon = "users" })
 local TabForge   = makeTab({ Title = "Inventory & Forge", Icon = "hammer" })
 local TabMisc    = makeTab({ Title = "Rewards & Misc", Icon = "gift" })
+local TabEvent   = makeTab({ Title = "Event", Icon = "snowflake" })
 local TabConfig  = makeTab({ Title = "Config", Icon = "settings" })
 
 -- =========================================================
 -- TAB 1: COMBAT (Story, Waves, Battle Helpers)
 -- =========================================================
+do
 StatusPara = TabCombat:Paragraph({
     Title = "Live Battle Telemetry",
     Desc = "Initializing telemetry...",
@@ -1457,10 +1568,12 @@ SecBattle:Dropdown({
         fireRemote("Setting", "speed", spd)
     end,
 })
+end
 
 -- =========================================================
 -- TAB 2: RAIDS & BOSSES
 -- =========================================================
+do
 BossesStatusPara = TabBosses:Paragraph({
     Title = "Bosses & Events Status",
     Desc = "Scanning team power, cooldowns, Arena Season & Guild Boss...",
@@ -1496,6 +1609,10 @@ SecRaid:Toggle({
     Flag = "AutoSoloRaid",
     Callback = function(v)
         State.autoSoloRaid = v
+        if v then
+            ModeCooldownUntil["raid"] = nil
+            LastSkipReason = "Ready"
+        end
         fireRemote("Setting", "raidAuto", v)
     end,
 })
@@ -1507,6 +1624,10 @@ SecRaid:Toggle({
     Flag = "AutoJoinRaid",
     Callback = function(v)
         State.autoJoinRaid = v
+        if v then
+            ModeCooldownUntil["raid"] = nil
+            LastSkipReason = "Ready"
+        end
     end,
 })
 
@@ -1718,13 +1839,15 @@ SecOtherBoss:Toggle({
         State.autoArena = v
     end,
 })
+end
 
 -- =========================================================
 -- TAB 3: TEAM & GACHA
 -- =========================================================
+do
 local SecTeam = TabTeam:Section({ Title = "Team & Fighter Progression", Opened = true })
 
-local function equipBestTeamOnce()
+equipBestTeamOnce = function()
     local d = getData()
     local list = {}
     for k, grade in pairs(d.owned or {}) do
@@ -2140,10 +2263,12 @@ SecLife:Toggle({
         end
     end,
 })
+end
 
 -- =========================================================
 -- TAB 4: INVENTORY & FORGE
 -- =========================================================
+do
 local SecBags = TabForge:Section({ Title = "Containers & Eggs", Opened = true })
 
 SecBags:Toggle({
@@ -2275,7 +2400,7 @@ local CrestFighterDropdown = SecGear:Dropdown({
     end,
 })
 
-local function refreshCrestHeroDropdown(showToast)
+refreshCrestHeroDropdown = function(showToast)
     local d = getData()
     rebuildFighterChoices(d)
     local vals = #FighterChoices > 0 and FighterChoices or { "None" }
@@ -2438,10 +2563,12 @@ SecBlacksmith:Toggle({
         State.autoCraftGear = v
     end,
 })
+end
 
 -- =========================================================
 -- TAB 5: REWARDS & MISC
 -- =========================================================
+do
 local SecRewards = TabMisc:Section({ Title = "Claims & Codes", Opened = true })
 
 SecRewards:Toggle({
@@ -2658,10 +2785,202 @@ SecUtility:Button({
         notify("Session Reset", "AFK telemetry counters have been reset.", 2.5)
     end,
 })
+end
 
 -- =========================================================
--- TAB 6: CONFIG (Save & Load Config + Keybind Info)
+-- TAB 6: EVENT (PIXELMAS)
 -- =========================================================
+do
+PixelmasStatusPara = TabEvent:Paragraph({
+    Title = "Pixelmas Event Telemetry",
+    Desc = "Scanning Pixelmas status, Frost Shards, Quests & Bags...",
+})
+
+local SecPxRaid = TabEvent:Section({ Title = "Krampus Winter Raid", Opened = true })
+
+SecPxRaid:Dropdown({
+    Title = "Krampus Raid Difficulty",
+    Values = RaidDiffNames,
+    Value = RaidDiffNames[1],
+    Flag = "KrampusDiff",
+    Callback = function(v)
+        State.krampusDiff = RaidDiffByName[v] or 1
+    end,
+})
+
+SecPxRaid:Toggle({
+    Title = "Auto Solo Krampus Raid",
+    Desc = "Runs private solo Krampus raids for Frost Shards, Gems, Ore, and Glacier Leash",
+    Value = false,
+    Flag = "AutoSoloKrampus",
+    Callback = function(v)
+        State.autoSoloKrampus = v
+        if v then
+            ModeCooldownUntil["raid"] = nil
+            LastSkipReason = "Ready"
+        end
+        fireRemote("Setting", "raidAuto", v)
+    end,
+})
+
+SecPxRaid:Toggle({
+    Title = "Auto Join Public Krampus Raid",
+    Desc = "Joins open public Krampus Raid lobbies matching selected difficulty",
+    Value = false,
+    Flag = "AutoJoinKrampus",
+    Callback = function(v)
+        State.autoJoinKrampus = v
+        if v then
+            ModeCooldownUntil["raid"] = nil
+            LastSkipReason = "Ready"
+        end
+    end,
+})
+
+local SecPxQuests = TabEvent:Section({ Title = "Pixelmas Daily Quests", Opened = true })
+
+SecPxQuests:Button({
+    Title = "Claim Ready Pixelmas Quests Now",
+    Desc = "Claims all completed Pixelmas daily quests and the 5/5 Bonus Shards reward",
+    Callback = function()
+        if claimPixelmasQuestsOnce then
+            local claimed, gained = claimPixelmasQuestsOnce(getData())
+            notify("Pixelmas Quests", string.format("Claimed %d reward(s) (+%d Frost Shards).", claimed or 0, gained or 0), 3)
+        end
+    end,
+})
+
+SecPxQuests:Toggle({
+    Title = "Auto Claim Pixelmas Quests & Bonus",
+    Desc = "Automatically claims completed Pixelmas daily quests and the 5/5 Bonus reward",
+    Value = false,
+    Flag = "AutoClaimPixelmasQuests",
+    Callback = function(v)
+        State.autoClaimPixelmasQuests = v
+    end,
+})
+
+local SecPxCrystal = TabEvent:Section({ Title = "Frost Crystals, Winter Eggs & Charm Capsules", Opened = true })
+
+SecPxCrystal:Dropdown({
+    Title = "Frost Crystal Pull Count",
+    Values = { "Auto Max (10x > 3x > 1x)", "10x", "3x", "1x" },
+    Value = "Auto Max (10x > 3x > 1x)",
+    MenuWidth = 230,
+    Flag = "PixelmasCrystalCount",
+    Callback = function(v)
+        State.pixelmasCrystalPullMode = v
+    end,
+})
+
+SecPxCrystal:Input({
+    Title = "Min Frost Shards Reserve",
+    Desc = "Keeps this many Frost Shards untouched when opening Frost Crystals (for saving Shop Skins)",
+    Placeholder = "e.g. 8000",
+    Value = "0",
+    Flag = "PixelmasMinShardReserve",
+    Callback = function(v)
+        State.pixelmasMinShardReserve = math.max(0, math.floor(tonumber(v) or 0))
+    end,
+})
+
+SecPxCrystal:Button({
+    Title = "Open Frost Crystals Now",
+    Desc = "Spends Frost Shards above reserve to open Frost Crystals immediately",
+    Callback = function()
+        if openFrostCrystalsOnce then
+            local ok, msg = openFrostCrystalsOnce(getData(), false)
+            notify("Frost Crystal", tostring(msg or (ok and "Opened!" or "Not enough Shards")), 3.5)
+        end
+    end,
+})
+
+SecPxCrystal:Toggle({
+    Title = "Auto Open Frost Crystals",
+    Desc = "Continuously opens Frost Crystals while Frost Shards stay above reserve",
+    Value = false,
+    Flag = "AutoOpenFrostCrystals",
+    Callback = function(v)
+        State.autoOpenFrostCrystals = v
+    end,
+})
+
+SecPxCrystal:Toggle({
+    Title = "Auto Hatch Winter Eggs",
+    Desc = "Automatically hatches Winter Eggs from Frost Crystals while Pet Bag has room",
+    Value = false,
+    Flag = "AutoHatchWinterEggs",
+    Callback = function(v)
+        State.autoHatchWinterEggs = v
+    end,
+})
+
+SecPxCrystal:Toggle({
+    Title = "Auto Open Christmas Charm Capsules",
+    Desc = "Automatically opens Christmas Charm Capsules in your bag",
+    Value = false,
+    Flag = "AutoOpenChristmasCapsules",
+    Callback = function(v)
+        State.autoOpenChristmasCapsules = v
+    end,
+})
+
+local SecPxShop = TabEvent:Section({ Title = "Pixelmas Frost Shard Shop", Opened = true })
+
+SecPxShop:Dropdown({
+    Title = "Pixelmas Shop Priority",
+    Values = {
+        "All Shop (Skins > Mythic > Daily)",
+        "Skins Only (Yule King > Santa Saw Pup)",
+        "Progression (Mythic > Capsule > Crest > Ore > Egg > Ticket)",
+        "Daily Items Only (Crest > Ore > Egg > Ticket)",
+        "Selected Item Only",
+    },
+    Value = "All Shop (Skins > Mythic > Daily)",
+    MenuWidth = 270,
+    Flag = "PixelmasShopMode",
+    Callback = function(v)
+        State.pixelmasShopMode = v
+    end,
+})
+
+SecPxShop:Dropdown({
+    Title = "Pixelmas Shop Target Item",
+    Values = PixelmasShopChoices,
+    Value = PixelmasShopChoices[1],
+    MenuWidth = 270,
+    Flag = "PixelmasShopTarget",
+    Callback = function(v)
+        State.pixelmasShopTarget = PixelmasShopByChoice[v] or State.pixelmasShopTarget
+    end,
+})
+
+SecPxShop:Button({
+    Title = "Buy Available Pixelmas Shop Now",
+    Desc = "Purchases affordable Pixelmas Shop items up to stock limit according to priority",
+    Callback = function()
+        if buyPixelmasShopOnce then
+            local boughtCount, spent = buyPixelmasShopOnce(getData())
+            notify("Pixelmas Shop", string.format("Purchased %d item(s) (%d Shards spent).", boughtCount or 0, spent or 0), 3)
+        end
+    end,
+})
+
+SecPxShop:Toggle({
+    Title = "Auto Buy Pixelmas Shop",
+    Desc = "Automatically buys Pixelmas Shop items as Frost Shards become available",
+    Value = false,
+    Flag = "AutoBuyPixelmasShop",
+    Callback = function(v)
+        State.autoBuyPixelmasShop = v
+    end,
+})
+end
+
+-- =========================================================
+-- TAB 7: CONFIG (Save & Load Config + Keybind Info)
+-- =========================================================
+do
 local ConfigManager = Window.ConfigManager
 
 local function refreshConfigList()
@@ -2797,6 +3116,16 @@ SecInfo:Paragraph({
 })
 
 SecInfo:Button({
+    Title = "ALL FEATURE OFF",
+    Desc = "Turns OFF every active toggle and automation across all tabs immediately",
+    Callback = function()
+        if disableAllFeatures then
+            disableAllFeatures()
+        end
+    end,
+})
+
+SecInfo:Button({
     Title = "Unload XLunaHUB",
     Desc = "Stops all automation loops and closes the interface",
     Callback = function()
@@ -2805,10 +3134,45 @@ SecInfo:Button({
         end
     end,
 })
+end
 
 -- =========================================================
 -- BACKGROUND AUTOMATION ENGINE
 -- =========================================================
+
+disableAllFeatures = function()
+    restoreIdentity()
+    local turnedOff = 0
+    for _, t in ipairs(TrackedToggles) do
+        if type(t) == "table" and t.Set then
+            local wasOn = (t.Value == true)
+            if wasOn then
+                turnedOff += 1
+            end
+            pcall(function()
+                t:Set(false)
+            end)
+        end
+    end
+    for k, v in pairs(State) do
+        if type(v) == "boolean" then
+            State[k] = false
+        end
+    end
+    fireRemote("Setting", "storyAuto", false)
+    fireRemote("Setting", "raidAuto", false)
+    BattleState.raidLobby = false
+    ModeCooldownUntil["raid"] = nil
+    LastSkipReason = (State.uiLanguage == "Indonesia (ID)") and "Semua fitur dimatikan" or "All features OFF"
+    if refreshTelemetryNow then pcall(refreshTelemetryNow) end
+    local isId = (State.uiLanguage == "Indonesia (ID)")
+    notify(
+        isId and "ALL FEATURE OFF" or "ALL FEATURE OFF",
+        isId and string.format("Seluruh settingan aktif (%d toggle) berhasil diubah ke OFF seketika.", turnedOff)
+            or string.format("Turned OFF %d active toggle(s) and all automation immediately.", turnedOff),
+        3.5
+    )
+end
 
 -- Anti-AFK Connections & Loop
 trackConnection(LocalPlayer.Idled:Connect(function()
@@ -2944,9 +3308,11 @@ local function checkElemRushPower(d, bossKey, customRoster)
 end
 
 local function checkRaidPower(d, bossKey, diffIdx)
-    local onCd, rem = isModeOnCooldown("raid")
-    if onCd then
-        return false, string.format("Raid cooldown %ds", rem)
+    if bossKey ~= "krampus" and not (State.autoSoloKrampus or State.autoJoinKrampus or State.autoSoloRaid or State.autoJoinRaid) then
+        local onCd, rem = isModeOnCooldown("raid")
+        if onCd then
+            return false, string.format("Raid cooldown %ds", rem)
+        end
     end
     local ratio = getPowerRatio()
     if ratio <= 0 then
@@ -3103,6 +3469,11 @@ refreshTelemetryNow = function()
         if formatBossesStatusDesc and BossesStatusPara then
             pcall(function()
                 BossesStatusPara:SetDesc(formatBossesStatusDesc())
+            end)
+        end
+        if formatPixelmasStatusDesc and PixelmasStatusPara then
+            pcall(function()
+                PixelmasStatusPara:SetDesc(formatPixelmasStatusDesc())
             end)
         end
     end
@@ -3285,37 +3656,64 @@ local function prepareWavesEntry()
     return BattleState.mode == "waves"
 end
 
-local function runSoloRaidStep(d)
+local function runSoloRaidStep(d, bossOverride, diffOverride)
     d = d or getData()
+    local bossKey = bossOverride or State.raidBoss
+    local diffIdx = diffOverride or State.raidDiff
+    if bossKey == "krampus" then
+        if Pixelmas and Pixelmas.Active and not Pixelmas.Active(getNow()) then
+            LastSkipReason = "Pixelmas ended or paused"
+            return false
+        end
+        if Raid.KrampusEnabled and Raid.KrampusEnabled.Get and Raid.KrampusEnabled:Get() == false then
+            LastSkipReason = "Krampus Raid paused"
+            return false
+        end
+    end
     syncBattleModeFromGame()
     if BattleState.raidEnded then
+        if bossKey == "krampus" and BattleState.raidReplayId and not BattleState.raidAutoIn then
+            local rp = invokeRemote("Raid", "replayWinter", BattleState.raidReplayId)
+            if type(rp) == "table" and rp.ok then
+                BattleState.raidEnded = false
+                BattleState.raidLobby = false
+                BattleState.raidReplayId = nil
+                LastSkipReason = "Krampus replayed"
+                return true
+            end
+        end
+        if BattleState.raidAutoIn and (os.clock() - (BattleState.lastEndAt or 0)) < ((Raid.AutoDelay or 5) + 3) then
+            LastSkipReason = "Krampus auto-restarting..."
+            return true
+        end
         invokeRemote("Raid", "leave")
         BattleState.raidEnded = false
         BattleState.raidLobby = false
+        BattleState.raidReplayId = nil
+        BattleState.raidAutoIn = nil
         task.wait(0.45)
     end
     if BattleState.mode == "raid" and not BattleState.raidLobby then
         return false
     end
-    local canRaid, whyRaid = checkRaidPower(d, State.raidBoss, State.raidDiff)
+    local canRaid, whyRaid = checkRaidPower(d, bossKey, diffIdx)
     if not canRaid then
         LastSkipReason = whyRaid
-        notifyOnce("raid_pw", "Solo Raid Blocked", whyRaid, 25)
+        notifyOnce("raid_pw_" .. tostring(bossKey), "Solo Raid Blocked", whyRaid, 25)
         return false
     end
     if not BattleState.raidLobby then
         if not prepareWavesEntry() then
             return false
         end
-        local cmd = (State.raidBoss == "krampus") and "soloWinter" or "create"
-        local c = invokeRemote("Raid", cmd, State.raidDiff, State.raidBoss)
+        local cmd = (bossKey == "krampus") and "soloWinter" or "create"
+        local c = invokeRemote("Raid", cmd, diffIdx, bossKey)
         if type(c) == "table" and c.ok then
             BattleState.raidLobby = true
             task.wait(0.25)
         else
             local msg = tostring(type(c) == "table" and c.msg or "Cannot create Raid")
             LastSkipReason = "Raid: " .. msg
-            ModeCooldownUntil["raid"] = os.clock() + 5
             notifyOnce("raid_err", "Solo Raid", LastSkipReason, 20)
             return false
         end
@@ -3324,7 +3722,7 @@ local function runSoloRaidStep(d)
         local sr = invokeRemote("Raid", "start")
         if type(sr) == "table" and sr.ok then
             BattleState.raidLobby = false
-            LastSkipReason = "Raid started"
+            LastSkipReason = (bossKey == "krampus") and "Krampus Raid started" or "Raid started"
             return true
         end
         local msg = tostring(type(sr) == "table" and sr.msg or "Waiting to start")
@@ -3332,15 +3730,16 @@ local function runSoloRaidStep(d)
         local low = msg:lower()
         if not (low:find("in %d") or low:find("wait") or low:find("soon")) then
             BattleState.raidLobby = false
-            ModeCooldownUntil["raid"] = os.clock() + 4
         end
         return true
     end
     return false
 end
 
-local function runJoinRaidStep(d)
+local function runJoinRaidStep(d, bossOverride, diffOverride)
     d = d or getData()
+    local bossKey = bossOverride or State.raidBoss
+    local diffIdx = diffOverride or State.raidDiff
     syncBattleModeFromGame()
     if BattleState.raidEnded then
         invokeRemote("Raid", "leave")
@@ -3351,7 +3750,7 @@ local function runJoinRaidStep(d)
     if BattleState.mode == "raid" then
         return false
     end
-    local canRaid, whyRaid = checkRaidPower(d, State.raidBoss, State.raidDiff)
+    local canRaid, whyRaid = checkRaidPower(d, bossKey, diffIdx)
     if not canRaid then
         LastSkipReason = whyRaid
         return false
@@ -3362,7 +3761,7 @@ local function runJoinRaidStep(d)
     local listRes = invokeRemote("Raid", "list")
     if type(listRes) == "table" and type(listRes.parties) == "table" then
         for _, p in ipairs(listRes.parties) do
-            if (not State.raidBoss or p.boss == State.raidBoss) and (not State.raidDiff or p.diff == State.raidDiff) then
+            if (not bossKey or p.boss == bossKey) and (not diffIdx or p.diff == diffIdx) then
                 local jr = invokeRemote("Raid", "join", p.id)
                 if type(jr) == "table" and jr.ok then
                     LastSkipReason = "Joined Raid lobby"
@@ -3772,14 +4171,278 @@ formatBossesStatusDesc = function()
     )
 end
 
--- Raid Loop (Standalone when AFK Scheduler is OFF)
-spawnLoop(1.4, function() return (not State.autoAfkScheduler) and (State.autoSoloRaid or State.autoJoinRaid) end, function()
+-- Pixelmas Event Automation Helpers & Loops
+local function getPixelmasDay(nowTs)
+    local sec = (Pixelmas and Pixelmas.SecondsPerDay) or 86400
+    return math.floor((nowTs or getNow()) / sec)
+end
+
+local function isPixelmasLive()
+    if not Pixelmas then return false end
+    local now = getNow()
+    if Pixelmas.Active and not Pixelmas.Active(now) then
+        return false
+    end
+    return true
+end
+
+formatPixelmasStatusDesc = function()
     local d = getData()
-    if State.autoSoloRaid then
+    local now = getNow()
+    if not Pixelmas then
+        return "Pixelmas module not detected in this game build."
+    end
+    local secPerDay = Pixelmas.SecondsPerDay or 86400
+    local day = math.floor(now / secPerDay)
+    local remEvent = math.max(0, (Pixelmas.EndAt or now) - now)
+    local dLeft = math.floor(remEvent / secPerDay)
+    local hLeft = math.floor((remEvent % secPerDay) / 3600)
+    local qRem = secPerDay - (now % secPerDay)
+    local qClock = string.format("%02d:%02d:%02d", math.floor(qRem / 3600), math.floor((qRem % 3600) / 60), math.floor(qRem % 60))
+
+    local px = type(d.pixelmas) == "table" and d.pixelmas or {}
+    local shards = tonumber(px.shards) or 0
+    local cPrice = (Pixelmas.CrystalPrice and select(2, safeGameCall(Pixelmas.CrystalPrice))) or 200
+    local cOpens = math.floor(shards / math.max(1, cPrice))
+    local wEggs = (Pets.Eggs and select(2, safeGameCall(Pets.Eggs, d, "winter_egg"))) or (tonumber(d.winterEggs) or 0)
+    local cCaps = (Pets.CapsuleCount and select(2, safeGameCall(Pets.CapsuleCount, d, 3))) or (tonumber(d.christmasCapsules) or 0)
+
+    local claimedCnt, readyCnt = 0, 0
+    local okRows, rows = safeGameCall(Pixelmas.Rows, d.quest, d.pixelmas, day)
+    if okRows and type(rows) == "table" then
+        for _, r in ipairs(rows) do
+            if r.claimed then
+                claimedCnt += 1
+            elseif (tonumber(r.progress) or 0) >= (tonumber(r.goal) or 1) then
+                readyCnt += 1
+            end
+        end
+    end
+
+    local okKrRec, krRec = safeGameCall(Raid.Rec, "krampus", State.krampusDiff or 1)
+    krRec = (okKrRec and tonumber(krRec)) or 35000
+    local krReq = math.floor(krRec * getPowerRatio())
+    local tp = getTeamPower(d)
+    local statusWord = isPixelmasLive() and "ACTIVE" or "PAUSED/ENDED"
+    local krState = (Raid.KrampusEnabled and Raid.KrampusEnabled.Get and Raid.KrampusEnabled:Get() == false) and "PAUSED" or "OPEN"
+
+    if State.uiLanguage == "Indonesia (ID)" then
+        return string.format(
+            "Event: %s (%dd %dj tersisa) | Reset Misi: %s | Krampus: %s\n" ..
+            "Frost Shards: %d (%d Crystal) | Winter Eggs: %d | Kapsul Natal: %d\n" ..
+            "Misi Pixelmas: %d/6 Diklaim (%d Siap) | Power: %d / Krampus Req: %d",
+            statusWord, dLeft, hLeft, qClock, krState,
+            shards, cOpens, wEggs, cCaps,
+            claimedCnt, readyCnt, tp, krReq
+        )
+    end
+    return string.format(
+        "Event: %s (%dd %dh left) | Quests Reset: %s | Krampus: %s\n" ..
+        "Frost Shards: %d (%d Crystals) | Winter Eggs: %d | Xmas Capsules: %d\n" ..
+        "Pixelmas Quests: %d/6 Claimed (%d Ready) | Team: %d / Krampus Req: %d",
+        statusWord, dLeft, hLeft, qClock, krState,
+        shards, cOpens, wEggs, cCaps,
+        claimedCnt, readyCnt, tp, krReq
+    )
+end
+
+claimPixelmasQuestsOnce = function(d)
+    if not Pixelmas or not isPixelmasLive() then return 0, 0 end
+    d = d or getData()
+    local day = getPixelmasDay()
+    local okRows, rows = safeGameCall(Pixelmas.Rows, d.quest, d.pixelmas, day)
+    if not okRows or type(rows) ~= "table" then return 0, 0 end
+
+    local claimedCount, totalGained = 0, 0
+    for idx = 1, #rows do
+        local r = rows[idx]
+        if type(r) == "table" and not r.claimed and (tonumber(r.progress) or 0) >= (tonumber(r.goal) or 1) then
+            local okCall, r1, r2, r3 = invokeMultiRemote("PixelmasClaim", day, idx)
+            if okCall and (r1 == true or (type(r1) == "table" and r1.ok)) then
+                claimedCount += 1
+                totalGained += (tonumber(r3) or tonumber(r.reward) or 0)
+                task.wait(0.15)
+            end
+        end
+    end
+    if claimedCount > 0 then
+        -- Check bonus slot 6 right after claiming rows 1..5
+        local fresh = getData()
+        local okR2, rows2 = safeGameCall(Pixelmas.Rows, fresh.quest, fresh.pixelmas, day)
+        if okR2 and type(rows2) == "table" and type(rows2[6]) == "table" then
+            local b = rows2[6]
+            if not b.claimed and (tonumber(b.progress) or 0) >= (tonumber(b.goal) or 5) then
+                local okB, b1, _, b3 = invokeMultiRemote("PixelmasClaim", day, 6)
+                if okB and (b1 == true or (type(b1) == "table" and b1.ok)) then
+                    claimedCount += 1
+                    totalGained += (tonumber(b3) or tonumber(b.reward) or 0)
+                end
+            end
+        end
+    end
+    return claimedCount, totalGained
+end
+
+openFrostCrystalsOnce = function(d, silent)
+    if not Pixelmas or not isPixelmasLive() then return false, "Pixelmas paused" end
+    d = d or getData()
+    local px = type(d.pixelmas) == "table" and d.pixelmas or {}
+    local shards = tonumber(px.shards) or 0
+    local reserve = tonumber(State.pixelmasMinShardReserve) or 0
+    local avail = shards - reserve
+    local price = (Pixelmas.CrystalPrice and select(2, safeGameCall(Pixelmas.CrystalPrice))) or 200
+    if avail < price then
+        return false, string.format("Shards %d - Reserve %d < %d", shards, reserve, price)
+    end
+
+    local mode = State.pixelmasCrystalPullMode or "Auto Max (10x > 3x > 1x)"
+    local n = 1
+    if mode == "Auto Max (10x > 3x > 1x)" then
+        if avail >= price * 10 then n = 10
+        elseif avail >= price * 3 then n = 3
+        else n = 1 end
+    elseif mode == "10x" then
+        n = 10
+    elseif mode == "3x" then
+        n = 3
+    else
+        n = 1
+    end
+    if avail < price * n then
+        return false, string.format("Need %d Shards above reserve for %dx pull", price * n, n)
+    end
+
+    local opened = tonumber(px.opened) or 0
+    local okCall, r1, r2, r3 = invokeMultiRemote("PixelmasCrystal", n, opened, nil, price)
+    if okCall and (r1 == true or (type(r1) == "table" and r1.ok)) then
+        local names = {}
+        if type(r3) == "table" and type(Pixelmas.ResultRewards) == "table" then
+            for _, rewardIdx in ipairs(r3) do
+                local def = Pixelmas.ResultRewards[rewardIdx]
+                if def and def.Name then
+                    table.insert(names, tostring(def.Name))
+                end
+            end
+        end
+        return true, (#names > 0) and table.concat(names, ", ") or string.format("Opened %dx Frost Crystal", n)
+    end
+    local msg = tostring(r2 or (type(r1) == "table" and r1.msg) or "Try again")
+    if not silent then LastSkipReason = "Crystal: " .. msg end
+    return false, msg
+end
+
+hatchWinterEggsOnce = function(d)
+    if not Pixelmas then return 0 end
+    d = d or getData()
+    local eggCount = (Pets.Eggs and select(2, safeGameCall(Pets.Eggs, d, "winter_egg"))) or (tonumber(d.winterEggs) or 0)
+    if eggCount <= 0 then return 0 end
+    local okR, room = safeGameCall(Pets.Room, d)
+    if not okR or (tonumber(room) or 0) <= 0 then
+        return 0
+    end
+    local n = math.min(math.floor(room), math.floor(eggCount), Pets.HatchMany or 10)
+    if n <= 0 then return 0 end
+    local okCall, r1 = invokeMultiRemote("PixelmasCrystal", "winter_egg", eggCount, n)
+    if okCall and (r1 == true or (type(r1) == "table" and r1.ok)) then
+        return n
+    end
+    return 0
+end
+
+openChristmasCapsulesOnce = function(d)
+    d = d or getData()
+    local cnt = (Pets.CapsuleCount and select(2, safeGameCall(Pets.CapsuleCount, d, 3))) or (tonumber(d.christmasCapsules) or 0)
+    if cnt <= 0 then return 0 end
+    local n = math.min(math.floor(cnt), 10)
+    local res = invokeRemote("Pet", "capsule", 3, n)
+    if res == true or (type(res) == "table" and res.ok ~= false) then
+        return n
+    end
+    return 0
+end
+
+local PixelmasShopOrderByMode = {
+    ["All Shop (Skins > Mythic > Daily)"] = { "yule", "santa", "mythic", "capsule", "crest", "ore", "egg", "ticket" },
+    ["Skins Only (Yule King > Santa Saw Pup)"] = { "yule", "santa" },
+    ["Progression (Mythic > Capsule > Crest > Ore > Egg > Ticket)"] = { "mythic", "capsule", "crest", "ore", "egg", "ticket" },
+    ["Daily Items Only (Crest > Ore > Egg > Ticket)"] = { "crest", "ore", "egg", "ticket" },
+}
+
+buyPixelmasShopOnce = function(d)
+    if not Pixelmas or not isPixelmasLive() then return 0, 0 end
+    d = d or getData()
+    local day = getPixelmasDay()
+    local mode = State.pixelmasShopMode or "All Shop (Skins > Mythic > Daily)"
+    local orderList = (mode == "Selected Item Only") and { State.pixelmasShopTarget or "yule" } or (PixelmasShopOrderByMode[mode] or PixelmasShopOrderByMode["All Shop (Skins > Mythic > Daily)"])
+
+    local itemById = {}
+    for _, item in ipairs(Pixelmas.Shop or {}) do
+        itemById[item.Id] = item
+    end
+
+    local totalBought, totalSpent = 0, 0
+    for _, id in ipairs(orderList) do
+        local item = itemById[id]
+        if item then
+            local limit = (type(item.Limit) == "table" and item.Limit.Get) and item.Limit:Get() or tonumber(item.Limit) or 0
+            local price = (type(item.Price) == "table" and item.Price.Get) and item.Price:Get() or tonumber(item.Price) or 0
+            for _ = 1, limit do
+                d = getData()
+                local shards = (type(d.pixelmas) == "table" and tonumber(d.pixelmas.shards)) or 0
+                local bought = (Pixelmas.Purchased and select(2, safeGameCall(Pixelmas.Purchased, d.pixelmas, id, item.Daily, day))) or 0
+                if bought >= limit or shards < price or price <= 0 then
+                    break
+                end
+                local okCall, r1 = invokeMultiRemote("PixelmasBuy", day, id, bought, price)
+                if okCall and (r1 == true or (type(r1) == "table" and r1.ok)) then
+                    totalBought += 1
+                    totalSpent += price
+                    task.wait(0.18)
+                else
+                    break
+                end
+            end
+        end
+    end
+    return totalBought, totalSpent
+end
+
+-- Raid & Krampus Raid Loop (Standalone when AFK Scheduler is OFF)
+spawnLoop(1.4, function() return (not State.autoAfkScheduler) and (State.autoSoloRaid or State.autoJoinRaid or State.autoSoloKrampus or State.autoJoinKrampus) end, function()
+    local d = getData()
+    if State.autoSoloKrampus then
+        runSoloRaidStep(d, "krampus", State.krampusDiff)
+    elseif State.autoSoloRaid then
         runSoloRaidStep(d)
+    elseif State.autoJoinKrampus then
+        runJoinRaidStep(d, "krampus", State.krampusDiff)
     elseif State.autoJoinRaid then
         runJoinRaidStep(d)
     end
+end)
+
+-- Pixelmas Quests, Crystals, Winter Eggs, Christmas Capsules & Shop Loops
+spawnLoop(2.5, function() return State.autoClaimPixelmasQuests end, function()
+    claimPixelmasQuestsOnce(getData())
+end)
+
+spawnLoop(1.2, function() return State.autoOpenFrostCrystals or State.autoHatchWinterEggs or State.autoOpenChristmasCapsules end, function()
+    local d = getData()
+    if State.autoOpenFrostCrystals then
+        openFrostCrystalsOnce(d, true)
+        task.wait(0.25)
+    end
+    if State.autoHatchWinterEggs then
+        hatchWinterEggsOnce(getData())
+        task.wait(0.25)
+    end
+    if State.autoOpenChristmasCapsules then
+        openChristmasCapsulesOnce(getData())
+    end
+end)
+
+spawnLoop(4.0, function() return State.autoBuyPixelmasShop end, function()
+    buyPixelmasShopOnce(getData())
 end)
 
 -- Boss Rush Loop (Standalone when AFK Scheduler is OFF)
@@ -3793,6 +4456,7 @@ spawnLoop(1.5, function() return (not State.autoAfkScheduler) and State.autoElem
 end)
 
 -- Dungeon Precision Engine
+do
 local handledDodgeK = nil
 local handledTurnKey = nil
 local handledChoiceFloor = nil
@@ -3880,6 +4544,7 @@ end, function()
         end
     end
 end)
+end
 
 spawnLoop(4.0, function() return (not State.autoAfkScheduler) and State.autoWorldBoss end, function()
     runWorldBossStep(getData())
@@ -5228,6 +5893,8 @@ spawnLoop(2.0, function() return State.antiStall end, function()
         fireRemote("Resync")
         BattleState.storyEnded = false
         BattleState.raidEnded = false
+        BattleState.raidReplayId = nil
+        BattleState.raidAutoIn = nil
         BattleState.rushEnded = false
         BattleState.elemEnded = false
         BattleState.dungeonEnded = false
@@ -5244,6 +5911,9 @@ local function hasReadySchedulerEvent(prof)
     local doElem = (prof == "All Daily & World Events" or prof == "Guild & Elemental Rush Only") or State.autoElemAllDaily or State.autoElemRush
     local d = getData()
 
+    if (State.autoSoloKrampus or State.autoJoinKrampus) and checkRaidPower(d, "krampus", State.krampusDiff) then
+        return true
+    end
     if State.autoSoloRaid and checkRaidPower(d, State.raidBoss, State.raidDiff) then
         return true
     end
@@ -5404,8 +6074,12 @@ spawnLoop(1.5, function() return State.autoAfkScheduler end, function()
     end
 
     -- Hold/continue pending Raid lobby
-    if BattleState.mode == "raid" and BattleState.raidLobby and State.autoSoloRaid then
-        runSoloRaidStep(getData())
+    if BattleState.mode == "raid" and BattleState.raidLobby and (State.autoSoloKrampus or State.autoSoloRaid) then
+        if State.autoSoloKrampus then
+            runSoloRaidStep(getData(), "krampus", State.krampusDiff)
+        else
+            runSoloRaidStep(getData())
+        end
         return
     end
 
@@ -5451,7 +6125,15 @@ spawnLoop(1.5, function() return State.autoAfkScheduler end, function()
         return
     end
 
-    -- 6. Explicit Raids & Bosses Toggles (Solo Raid, Join Raid, Dungeon, Arena)
+    -- 6. Explicit Raids, Event Krampus & Bosses Toggles
+    if State.autoSoloKrampus and runSoloRaidStep(d, "krampus", State.krampusDiff) then
+        task.wait(0.6)
+        return
+    end
+    if State.autoJoinKrampus and runJoinRaidStep(d, "krampus", State.krampusDiff) then
+        task.wait(0.6)
+        return
+    end
     if State.autoSoloRaid and runSoloRaidStep(d) then
         task.wait(0.6)
         return
